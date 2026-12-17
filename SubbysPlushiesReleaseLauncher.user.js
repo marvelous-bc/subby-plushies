@@ -2,10 +2,14 @@
 // @name         BC - Subby's Plushies + Wardrobe (Release Launcher)
 // @namespace    subbycat.subbysplushies.release-live-loader
 // @author       Marvelous
-// @version      1.0.0
+// @version      1.0.1
 // @description  Loads the latest public Subby's Plushies + Wardrobe from GitHub on every BC page load; no SHA-256 maintenance needed.
 // @homepageURL  https://github.com/marvelous-bc/subby-plushies
 // @supportURL   https://github.com/marvelous-bc/subby-plushies/issues
+// @match        https://*.bondageprojects.elementfx.com/dev/*
+// @match        https://*.bondageeurope.com/dev/*
+// @match        https://*.bondage-europe.com/dev/*
+// @match        https://*.bondage-asia.com/dev/*
 // @match        https://bondageprojects.elementfx.com/R*
 // @match        https://www.bondageprojects.elementfx.com/R*
 // @match        https://bondageeurope.com/*/BondageClub/
@@ -36,7 +40,7 @@
     // script should be enabled in the userscript manager: this launcher.
     if (window[LOADER_KEY]) return;
     const status = {
-        loaderVersion: "1.0.0",
+        loaderVersion: "1.0.1",
         phase: "starting",
         version: null,
         transport: "fetch",

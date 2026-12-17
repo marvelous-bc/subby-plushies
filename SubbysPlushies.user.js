@@ -2,13 +2,17 @@
 // @name         Subby's Plushies & Essentials
 // @namespace    subbycat.subbysplushies
 // @author	     Marvelous
-// @version      4.0.17
-// @description  4.0.17 R134 compatibility: layer colors, wardrobe and action/character smoothers
+// @version      4.0.19
+// @description  4.0.19 R135 beta support: layer colors, wardrobe and action/character smoothers
 // @released     2026-11-18
 // @homepageURL   https://github.com/marvelous-bc/subby-plushies
 // @supportURL    https://github.com/marvelous-bc/subby-plushies/issues
 // @updateURL     https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies.user.js
 // @downloadURL   https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies.user.js
+// @match        https://*.bondageprojects.elementfx.com/dev/*
+// @match        https://*.bondageeurope.com/dev/*
+// @match        https://*.bondage-europe.com/dev/*
+// @match        https://*.bondage-asia.com/dev/*
 // @match        https://*.bondageprojects.elementfx.com/R*
 // @match        https://bondageprojects.elementfx.com/R*
 // @match        https://bondageprojects.com/R*
@@ -30,7 +34,7 @@
 // ==/UserScript==
 function SubbysPlushiesPageMain() {
     "use strict";
-    const VERSION = "4.0.17";
+    const VERSION = "4.0.19";
     try {
         document.documentElement?.setAttribute("data-subbys-plushies-runtime", "main-world-active");
         document.documentElement?.setAttribute("data-subbys-plushies-version", VERSION);
@@ -3112,6 +3116,8 @@ function SubbysPlushiesPageMain() {
             if (/SubbyHeartkeepersLanternFloor(?:_Floor(?:_0)?|_Preview)?\.png$/i.test(normalized)) return SUBBY_LANTERN_FLOOR_IMAGE;
         }
         for (const entry of WARDROBE_ITEMS) {
+            // All supported filenames and layer-subfolder paths contain the asset name.
+            if (!normalized.includes(entry.name)) continue;
             const spriteGroups = entry.group === "HairAccessory2"
                 ? ["HairAccessory2", "HairAccessory1"] : [entry.group];
             const segment = spriteGroups.map(group => `/${group}/`).find(part => normalized.includes(part));
@@ -3691,6 +3697,7 @@ function SubbysPlushiesPageMain() {
     const lazyNativeImageElementsBySource = new Map();
     const lazyNativeImageSourceByElement = new WeakMap();
     let renderFallbackImage = null;
+    let firstPlushArtwork;
     let hairActionIconImage = null;
     let faceActionIconImage = null;
     let pointingActionIconImage = null;
@@ -9607,6 +9614,9 @@ function SubbysPlushiesPageMain() {
             nativePresenceDrawMetrics.calls++;
             if(window.CurrentScreen!=='ChatRoom')return next(args);
             if(document.hidden){nativePresenceDrawMetrics.hiddenSkips++;return next(args);}
+            const options = args[4];
+            const destination = options?.destCanvas ?? args[5];
+            if (options?.drawAvatar === false || (destination && destination !== window.MainCanvas)) return next(args);
             const candidate=args?.[0];
             if(!candidate||typeof candidate!=='object')return next(args);
             const now=Date.now();
@@ -26604,13 +26614,15 @@ function SubbysPlushiesPageMain() {
         if (dirtyPlushRenderFrame || !plushScreenVisible()) return;
         dirtyPlushRenderFrame = window.requestAnimationFrame(flushDirtyPlushCharacters);
     }
-    function refreshLazyRenderConsumers(source) {
+    function refreshLazyImageMappings(source) {
         // Reuse mapping object so existing image lookups never need a wholesale
         // reconstruction whenever ONE lazily loaded plushie finishes decoding.
         if (perfEnabled('assetCache') && imageMappings) {
-            buildImageMappings(imageMappings,new Set(renderIndexesForSource(source)));
+            buildImageMappings(imageMappings, renderIndexesForSource(source));
             perfCount('incrementalAssetRemaps');
         } else imageMappings = buildImageMappings();
+    }
+    function refreshPlushWearers(source) {
         if (window.CurrentScreen !== "ChatRoom") return;
         const characters = Array.isArray(window.ChatRoomCharacter) ? window.ChatRoomCharacter : [];
         const members = characters.includes(window.Player) ? characters : [...characters, window.Player];
@@ -26642,7 +26654,10 @@ function SubbysPlushiesPageMain() {
             const resolved = image || renderFallbackImage || renderImages[0] || makeTransparentRenderFallback();
             for (const index of renderIndexesForSource(source)) renderImages[index] = resolved;
             refreshTrackedNativeImageElements(source, resolved);
-            if (refreshConsumers && image) refreshLazyRenderConsumers(source);
+            if (refreshConsumers && image) {
+                refreshLazyImageMappings(source);
+                refreshPlushWearers(source);
+            }
             return resolved;
         })().finally(() => renderImagePromises.delete(source));
         renderImagePromises.set(source, promise);
@@ -26671,7 +26686,7 @@ function SubbysPlushiesPageMain() {
             buildImageMappings(imageMappings);
             refreshTrackedNativeImageElements(PLUSH_IMAGES[0], rendered);
             // Only addon-managed visuals are redrawn, never the BC native loop.
-            refreshLazyRenderConsumers(PLUSH_IMAGES[0]);
+            refreshPlushWearers(PLUSH_IMAGES[0]);
             return true;
         }).catch(e => {
             warn("Subbycat artwork unavailable; plugin remains usable with a temporary placeholder.", e);
@@ -26744,8 +26759,7 @@ function SubbysPlushiesPageMain() {
                 mappings[`${base.replace(`/${ASSET_NAME}`, `/Preview/${ASSET_NAME}`)}.png`] = renderImages[0];
                 for (const size of SIZE_TOKENS) mappings[`${base}_${size}.png`] = renderImages[0];
             }
-            PLUSHES.forEach((_, index) => {
-                if (onlyIndexes && !onlyIndexes.has(index)) return;
+            for (const index of onlyIndexes ?? PLUSHES.keys()) {
                 const layerName = `Plush${index + 1}`;
                 const typeToken = `${MODULE_KEY}${index}`;
                 const image = renderImages[index];
@@ -26762,7 +26776,7 @@ function SubbysPlushiesPageMain() {
                     mappings[`${base}_${typeToken}_${size}_${layerName}.png`] = image;
                     mappings[`${base}_${size}_${layerName}_${typeToken}.png`] = image;
                 }
-            });
+            }
         }
         return mappings;
     }
@@ -27501,7 +27515,6 @@ function SubbysPlushiesPageMain() {
             if (slot === "hair") hairActionIconImage = image;
             else if (slot === "face") faceActionIconImage = image;
             else pointingActionIconImage = image;
-            imageMappings = buildImageMappings();
             scheduleLocalOverlayReposition();
         }).catch(e => {
             actionIconFailureUntil.set(slot, Date.now() + 120000);
@@ -27592,11 +27605,7 @@ function SubbysPlushiesPageMain() {
         const wardrobeSprite = wardrobeSpriteForPath(source);
         if (wardrobeSprite) return wardrobeSprite;
         if (!imageMappings) return source;
-        if (
-            !source.includes(ASSET_NAME) &&
-            !source.includes("SubbysPlushies") &&
-            !source.includes("subbysplushies")
-        ) return source;
+        if (!source.includes(ASSET_NAME) && !source.includes("subbysplushies")) return source;
         const normalized = normalizeAssetImagePath(source);
         if (typeof normalized !== "string") return source;
         const direct = imageMappings[normalized];
@@ -27845,6 +27854,31 @@ function SubbysPlushiesPageMain() {
         return data;
     };
     function installImageMappingHooks() {
+        // R135's bitmap cache fetches sprite bytes before decoding them.
+        const fetchHook = installHook("CommonFetch", 1000, (args, next) => {
+            const url = args[0];
+            if (typeof url !== "string" || url.startsWith("data:") || !/subby/i.test(url) ||
+                !/\.png(?:[?#]|$)/i.test(url)) return next(args);
+            const mapped = mapImageSource(url);
+            if (!mapped || mapped === url) return next(args);
+            return (async () => {
+                let sprite = mapped;
+                if (url.includes(ASSET_NAME)) {
+                    const index = plushOptionFromNativeImagePath(url);
+                    if (!validPlushOption(index) || PLUSH_IMAGES[index] === PLUSH_IMAGES[0]) {
+                        await firstPlushArtwork;
+                        sprite = mapImageSource(url);
+                    } else {
+                        sprite = await ensureRenderImage(index);
+                    }
+                }
+                const response = await next([sprite, ...args.slice(1)]);
+                if (!response.ok) return response;
+                const headers = new Headers(response.headers);
+                headers.set("Cache-Control", "no-store");
+                return new Response(response.body, { status: response.status, headers });
+            })();
+        });
         const nativeImageHook = installNativeImageElementHook();
         let fallbackHook = null;
         if (typeof window.DrawGetImage === "function" || typeof window.DrawImage === "function" || typeof window.DrawImageEx === "function") {
@@ -27859,10 +27893,7 @@ function SubbysPlushiesPageMain() {
             for (const functionName of candidates) {
                 const installed = installHook(functionName, 1000, (args, next) => {
                     const source = args?.[0];
-                    if (typeof source !== "string" ||
-                        (!source.includes("SubbysPlushies") && !source.includes("subbysplushies") && !wardrobeSpriteForPath(source))) {
-                        return next(args);
-                    }
+                    if (typeof source !== "string") return next(args);
                     const mapped = mapImageSource(source);
                     if (mapped === source) return next(args);
                     const mappedArgs = args.slice();
@@ -27876,7 +27907,7 @@ function SubbysPlushiesPageMain() {
                 }
             }
         }
-        if (!nativeImageHook && !fallbackHook) {
+        if (!nativeImageHook && !fallbackHook && !fetchHook) {
             throw new Error("No browser or BC image-loading hook was available for the plush image mapper.");
         }
         log(
@@ -30769,17 +30800,14 @@ function SubbysPlushiesPageMain() {
         if (image) return image;
         if (typeof window.DrawCharacter !== 'function' ||
             !window.MainCanvas || typeof window.MainCanvas.drawImage !== 'function') return null;
-        const prev = window.MainCanvas;
         const canvas = document.createElement('canvas');
         canvas.width=500;canvas.height=1000;
         const ctx=canvas.getContext('2d');
         if(!ctx) return null;
         try {
-          window.MainCanvas=ctx;
-          window.DrawCharacter(shadow,0,0,1,false);
+          window.DrawCharacter(shadow,0,0,1,false,ctx);
           image=compactPortrait(canvas);
         } catch (_) { image=null; }
-        finally { window.MainCanvas=prev; }
         return image;
       }
       const previewPending=new Map();
@@ -33862,7 +33890,7 @@ function SubbysPlushiesPageMain() {
         optionalStartupStep('lantern-light-native-layer',subbyLanternLightSync);
         // Prepare image mappings immediately and finish downloading images in
         // the background, so BC/network latency cannot block native registration.
-        const plushStartupArtwork = prepareRenderImages();
+        const plushStartupArtwork = firstPlushArtwork = prepareRenderImages();
         try { installSubbysOutfitTimeMachine(); }
         catch (e) { warn("Outfit Time Machine initialization failed:", e); }
         optionalStartupStep("wardrobe-native-picker", installWardrobeNativePickerHooks);
@@ -33990,7 +34018,7 @@ function SubbysPlushiesPageMain() {
 (() => {
     "use strict";
     const BOOT_TAG = "[Subby's Plushies bootstrap]";
-    const VERSION = "4.0.17";
+    const VERSION = "4.0.19";
     const RUNTIME_ATTR = "data-subbys-plushies-runtime";
     const VERSION_ATTR = "data-subbys-plushies-version";
     function pageGlobalsVisible() {
