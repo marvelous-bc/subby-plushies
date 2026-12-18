@@ -2,9 +2,9 @@
 // @name         Subby's Plushies & Essentials
 // @namespace    subbycat.subbysplushies
 // @author	     Marvelous
-// @version      4.0.19
-// @description  4.0.19 R135 beta support: layer colors, wardrobe and action/character smoothers
-// @released     2026-11-18
+// @version      4.1.0
+// @description  4.1.0 Performance Engine 2.0: coordinated budgets, policy and owned lifecycle
+// @released     2026-12-17
 // @homepageURL   https://github.com/marvelous-bc/subby-plushies
 // @supportURL    https://github.com/marvelous-bc/subby-plushies/issues
 // @updateURL     https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies.user.js
@@ -34,7 +34,7 @@
 // ==/UserScript==
 function SubbysPlushiesPageMain() {
     "use strict";
-    const VERSION = "4.0.19";
+    const VERSION = "4.1.0";
     try {
         document.documentElement?.setAttribute("data-subbys-plushies-runtime", "main-world-active");
         document.documentElement?.setAttribute("data-subbys-plushies-version", VERSION);
@@ -758,7 +758,7 @@ function SubbysPlushiesPageMain() {
     // access permissions, third-party functions, or multiplayer traffic.
     const PERF_ENGINE_KEY = 'SubbysPlushies:performance-engine:v1';
     const PERF_FEATURES = Object.freeze(['outfitEvents','targetedLabels','unifiedUI','redrawBatch',
-        'assetCache','lazyPanels','memoryCleanup','addonAdapters']);
+        'assetCache','lazyPanels','memoryCleanup','addonAdapters','frameBudget']);
     const perfEngineState = { flags: null, failures: Object.create(null), counters: Object.create(null),
         lastFailure: null, profiler: null, callbacks: new Set(), uiTimer: null, uiObserver: null,
         uiWatchdog: null, uiLastScreen: null, uiHooks: [], lastRoom: null, lastAddonList: [] };
@@ -902,7 +902,7 @@ function SubbysPlushiesPageMain() {
         if (!perfEnabled('memoryCleanup')) return;
         // Only stale Essentials references. Do not alter BC-owned resources.
         perfSafe('memoryCleanup', () => {
-            if (dirtyPlushRenderFrame) { cancelAnimationFrame(dirtyPlushRenderFrame); dirtyPlushRenderFrame=0; }
+            if (dirtyPlushRenderFrame) { subbysFrameCancel('redraw','dirty-art'); dirtyPlushRenderFrame=0; }
             dirtyPlushCharacters.clear();
             manualPlushMainBounds.clear();
             lastCharacterChatRoomDraw.clear();
@@ -912,10 +912,13 @@ function SubbysPlushiesPageMain() {
     }
     function perfExposeEngine() {
         window.SubbysPerformanceEngine = Object.freeze({
-            version:'1.0.0',status:()=>({version:VERSION,features:{...perfFlags()},counters:{...perfEngineState.counters},
+            version:'2.0.0',status:()=>({version:VERSION,features:{...perfFlags()},counters:{...perfEngineState.counters},
                 failures:{...perfEngineState.failures},lastFailure:perfEngineState.lastFailure,
                 ui:perfUIBus.status(),addons:perfAddonAdapters(),profiling:!!perfEngineState.profiler,
-            reconnect:reconnectPerfStatus()}),
+            reconnect:reconnectPerfStatus(),policy:subbysPolicyStatus(),
+            frameCoordinator:subbysFrameCoordinator.status(),lifecycle:subbysLifecycle.status(),
+            compatibility:{nativeDrawUnthrottled:true,externalBridgeCallbacksBudgeted:false,
+                hooks:hookBackend,sharedFrameBudget:perfEnabled('frameBudget')}}),
             setFeature: perfSetFeature,
             profileStart: perfStartProfiler,
             profileStop: perfStopProfiler,
@@ -3784,6 +3787,7 @@ function SubbysPlushiesPageMain() {
     let lastOfferPromptDisplayed = null;
     let lastOfferActionSeen = null;
     let offerChatObserver = null;
+    let offerChatObserverUiUnwatch = null;
     let offerChatObservedRoot = null;
     let offerChatObserverMonitor = null;
     let offerChatObserverAttachCount = 0;
@@ -4277,103 +4281,460 @@ function SubbysPlushiesPageMain() {
     const CHAT_STYLE_SYMBOLS = Object.freeze(['♡ ✧','♛ ✦','☾ ✧','✦ ★','🔥 ✦','🐾 ♡','❀ ♡','★ ✦','none']);
     const CHAT_STYLE_BORDERS = Object.freeze(['solid','dashed','double','none']);
 
-    // v3.9.37: Entirely local, optional, reversible performance profiles.
-    // Never modifies BC's game loop or any other addon. All profile changes
-    // preserve messages, custom colors, saves, and chat packet formatting.
+    // Performance Engine 2.0. Private ownership registry: only handles created
+    // by Essentials enter this registry. Never wrap browser/native timers.
+    function createSubbysLifecycle(host, clock){
+        const scopes=new Map();
+        const stats={created:0,released:0,cancelled:0,disposeErrors:0};
+        function lookup(scope,key){return scopes.get(scope)?.get(key);}
+        function forget(scope,key,entry){
+            const map=scopes.get(scope);
+            if(!map||map.get(key)!==entry)return false;
+            map.delete(key);if(!map.size)scopes.delete(scope);
+            stats.released++;return true;
+        }
+        function cancel(scope,key){
+            const entry=lookup(scope,key);
+            if(!entry||!forget(scope,key,entry))return false;
+            stats.cancelled++;
+            try{entry.dispose();}catch(_){stats.disposeErrors++;}
+            return true;
+        }
+        function reserve(scope,key,kind,dispose=()=>{}){
+            cancel(scope,key);
+            let map=scopes.get(scope);
+            if(!map){map=new Map();scopes.set(scope,map);}
+            const entry={kind,dispose};
+            map.set(key,entry);stats.created++;
+            return entry;
+        }
+        function adopt(scope,key,kind,dispose){
+            reserve(scope,key,kind,dispose);return true;
+        }
+        function clear(scope){
+            let n=0;
+            for(const key of Array.from(scopes.get(scope)?.keys()||[]))if(cancel(scope,key))n++;
+            return n;
+        }
+        function once(scope,key,kind,schedule,stop,fn){
+            const entry=reserve(scope,key,kind);
+            try{
+                const id=schedule(value=>{
+                    if(forget(scope,key,entry))fn(value);
+                });
+                entry.dispose=()=>stop(id);
+                return true;
+            }catch(e){forget(scope,key,entry);throw e;}
+        }
+        function timeout(scope,key,fn,delay){
+            return once(scope,key,'timeout',cb=>host.setTimeout(cb,delay),id=>host.clearTimeout(id),fn);
+        }
+        function frame(scope,key,fn){
+            if(typeof host.requestAnimationFrame==='function'&&typeof host.cancelAnimationFrame==='function')
+                return once(scope,key,'raf',cb=>host.requestAnimationFrame(cb),id=>host.cancelAnimationFrame(id),fn);
+            return once(scope,key,'frame-timer',cb=>host.setTimeout(()=>cb(clock()),16),
+                id=>host.clearTimeout(id),fn);
+        }
+        function interval(scope,key,fn,delay){
+            const entry=reserve(scope,key,'interval');
+            try{
+                const id=host.setInterval(()=>{if(lookup(scope,key)===entry)fn();},delay);
+                entry.dispose=()=>host.clearInterval(id);return true;
+            }catch(e){forget(scope,key,entry);throw e;}
+        }
+        function listen(scope,key,target,type,fn,options){
+            cancel(scope,key);
+            target.addEventListener(type,fn,options);
+            return adopt(scope,key,'listener',()=>target.removeEventListener(type,fn,options));
+        }
+        function status(){
+            const counts={};let total=0;
+            for(const [scope,map] of scopes){
+                const byKind={};
+                for(const entry of map.values())byKind[entry.kind]=(byKind[entry.kind]||0)+1;
+                counts[scope]={count:map.size,byKind};total+=map.size;
+            }
+            return {total,scopes:counts,...stats};
+        }
+        return Object.freeze({adopt,clear,cancel,timeout,frame,interval,listen,status,
+            has:(scope,key)=>!!lookup(scope,key)});
+    }
+    const subbysLifecycle=createSubbysLifecycle(window,()=>performance.now());
+
+    // One event-driven dispatcher for Essentials' own optional frame tasks.
+    // Fixed producer keys, two FIFO lanes, no external callback admission.
+    // Continuations enqueued during a dispatch are eligible next frame only.
+    function createSubbysFrameCoordinator(life,clock,hidden,budget,reportError){
+        const queues=[new Map(),new Map()]; // interactive, history
+        const stats={frames:0,processed:0,merged:0,cancelled:0,errors:0,
+            budgetYields:0,peakPending:0,maxFrameMs:0,overBudgetFrames:0};
+        const taskStats=Object.create(null);
+        let sequence=0,streak=0,running=false,deadline=Infinity;
+        const count=()=>queues[0].size+queues[1].size;
+        const id=(scope,key)=>scope+':'+key;
+        function cancel(scope,key){
+            const name=id(scope,key);
+            const removed=queues[0].delete(name)||queues[1].delete(name);
+            if(removed)stats.cancelled++;
+            if(!count())life.cancel('frame-coordinator','tick');
+            return removed;
+        }
+        function clear(scope){
+            let n=0;
+            for(const lane of queues)for(const [name,task] of lane){
+                if(task.scope===scope){lane.delete(name);stats.cancelled++;n++;}
+            }
+            if(!count())life.cancel('frame-coordinator','tick');
+            return n;
+        }
+        function schedule(){
+            if(running||hidden()||!count()||life.has('frame-coordinator','tick'))return;
+            life.frame('frame-coordinator','tick',flush);
+        }
+        function request(scope,key,fn,priority='interactive'){
+            if(typeof fn!=='function')return false;
+            const name=id(scope,key);
+            const merged=queues[0].delete(name)||queues[1].delete(name);
+            if(merged)stats.merged++;
+            const lane=queues[priority==='background'?1:0];
+            lane.set(name,{scope,key,fn,sequence:++sequence});
+            stats.peakPending=Math.max(stats.peakPending,count());
+            schedule();return true;
+        }
+        function head(i,cutoff){
+            const next=queues[i].entries().next();
+            return !next.done&&next.value[1].sequence<=cutoff?next.value:null;
+        }
+        function flush(){
+            if(hidden()||running)return;
+            running=true;
+            const started=clock(),cutoff=sequence;
+            let frameBudget=Infinity,visited=0;
+            try{
+                const requested=budget();
+                frameBudget=Number.isFinite(requested)?Math.max(1,requested):Infinity;
+                deadline=started+frameBudget;
+                while(!hidden()&&visited<12&&clock()<deadline){
+                    const live=head(0,cutoff),history=head(1,cutoff);
+                    const useLive=!!live&&(!history||streak<3);
+                    const entry=useLive?live:history;
+                    if(!entry)break;
+                    const [name,task]=entry;queues[useLive?0:1].delete(name);
+                    streak=useLive?Math.min(3,streak+1):0;visited++;
+                    const start=clock();
+                    try{task.fn();}catch(e){stats.errors++;try{reportError(name,e);}catch(_){}}
+                    finally{
+                        const elapsed=Math.max(0,clock()-start);
+                        const rec=taskStats[name]||(taskStats[name]={calls:0,totalMs:0,maxMs:0});
+                        rec.calls++;rec.totalMs+=elapsed;rec.maxMs=Math.max(rec.maxMs,elapsed);
+                        stats.processed++;
+                    }
+                }
+                if(count()&&clock()>=deadline)stats.budgetYields++;
+            }finally{
+                const elapsed=Math.max(0,clock()-started);
+                stats.frames++;stats.maxFrameMs=Math.max(stats.maxFrameMs,elapsed);
+                if(elapsed>frameBudget)stats.overBudgetFrames++;
+                deadline=Infinity;running=false;schedule();
+            }
+        }
+        function visibility(){
+            if(hidden())life.cancel('frame-coordinator','tick');
+            else schedule();
+        }
+        return Object.freeze({request,cancel,clear,visibility,
+            roomFor:(start,limit)=>clock()<Math.min(start+limit,deadline),
+            status:()=>({pending:count(),interactive:queues[0].size,background:queues[1].size,
+                scheduled:life.has('frame-coordinator','tick'),running,...stats,
+                tasks:Object.fromEntries(Object.entries(taskStats).map(([k,v])=>[k,{...v}]))})});
+    }
+    const subbysFrameCoordinator=createSubbysFrameCoordinator(subbysLifecycle,()=>performance.now(),
+        ()=>document.hidden,()=>perfEnabled('frameBudget')?subbysPolicyFrameBudget():Infinity,
+        (name,e)=>console.warn('[Subby frame coordinator]',name,e));
+    function subbysFrameRequest(scope,key,fn,priority){
+        return subbysFrameCoordinator.request(scope,key,fn,priority);
+    }
+    function subbysFrameCancel(scope,key){return subbysFrameCoordinator.cancel(scope,key);}
+    function subbysFrameHasTime(start,limit){return subbysFrameCoordinator.roomFor(start,limit);}
+    subbysLifecycle.listen('engine','frame-visibility',document,'visibilitychange',
+        ()=>subbysFrameCoordinator.visibility(),{passive:true});
+
+    // User settings are kept in their existing storage keys. Both signals are
+    // evidence for one arbiter, not two independent mode-writing systems.
     const SUBBYS_ADAPTIVE_KEY='SubbysPlushies:adaptive-performance:v1';
     const SUBBYS_PROFILE_LEVELS=Object.freeze({
         quality:Object.freeze({gradients:50,reactions:180,emotes:40,queueMs:6}),
         balanced:Object.freeze({gradients:50,reactions:80,emotes:20,queueMs:4}),
         performance:Object.freeze({gradients:20,reactions:40,emotes:8,queueMs:3})
     });
-    const subbysAdaptiveState=(()=>{
+    const SUBBYS_PROFILE_ORDER=Object.freeze(['performance','balanced','quality']);
+    const subbysPolicyState=(()=>{
         let saved={};try{saved=JSON.parse(localStorage.getItem(SUBBYS_ADAPTIVE_KEY)||'{}')||{};}catch(_){}
-        const requested=['quality','balanced','performance'].includes(saved.profile)?saved.profile:'balanced';
-        return {base:requested,active:requested,automatic:saved.automatic!==false,
-            slowCount:0,fastCount:0,lastSlow:0,lastSwitch:0,switches:0,measurements:0};
+        const requested=SUBBYS_PROFILE_ORDER.includes(saved.profile)?saved.profile:'balanced';
+        return {
+            profile:{base:requested,active:requested,workload:requested,automatic:saved.automatic!==false,
+                slowCount:0,fastCount:0,lastSlow:0,lastSwitch:0,switches:0,measurements:0,lastMeasurementAt:null},
+            fps:{recent:[],last:0,slow:0,fast:0,owned:false,samples:0,rejected:0,cancelled:0,sampling:false},
+            lastAutoTransition:null,lastReason:'startup',transitions:0,uiWatch:null
+        };
     })();
+    // Compatibility alias for existing profile UI and API readers.
+    const subbysAdaptiveState=subbysPolicyState.profile;
     function subbysProfile(){return SUBBYS_PROFILE_LEVELS[subbysAdaptiveState.active];}
     function subbysAdaptivePersist(){try{localStorage.setItem(SUBBYS_ADAPTIVE_KEY,JSON.stringify({
         profile:subbysAdaptiveState.base,automatic:subbysAdaptiveState.automatic}));}catch(_){}}
     function subbysAdaptiveSwitch(profile){
-        if(!SUBBYS_PROFILE_LEVELS[profile]||profile===subbysAdaptiveState.active)return false;
+        if(!SUBBYS_PROFILE_ORDER.includes(profile)||profile===subbysAdaptiveState.active)return false;
         subbysAdaptiveState.active=profile;subbysAdaptiveState.lastSwitch=Date.now();subbysAdaptiveState.switches++;
-        // Reuse the existing 50-row gradient ring; no global log mutation.
-        if(typeof chatGradientReseed==='function')chatGradientReseed();
-        if(typeof quickReactionPurge==='function')quickReactionPurge();
+        // Switch budget immediately; visually refresh once on the next shared
+        // frame. Native append/render paths are not deferred by this decision.
+        subbysFrameRequest('chat','profile-refresh',()=>{
+            if(window.CurrentScreen==='ChatRoom'){
+                chatGradientReseed();quickReactionPurge();
+            }
+        },'interactive');
         return true;
     }
-    // Only sample distinct periods: a burst of eight DOM events is not eight slow frames.
-    function subbysAdaptiveSample(ms){
-        const st=subbysAdaptiveState;
-        if(!st.automatic || document.hidden || !Number.isFinite(ms) ||
-            isLowCpuMode() || essentialsConfig().manualModeLock) return;
-        const now=Date.now();
-        if(now-(st.lastMeasurementAt||0)<250)return;
-        st.lastMeasurementAt=now;st.measurements++;
-        if(ms>=10){st.slowCount++;st.fastCount=0;st.lastSlow=now;}
-        else if(ms<3){st.fastCount++;if(st.slowCount)st.slowCount--;}
-        if(st.slowCount>=8 && now-st.lastSwitch>90000){
-            const downgrade=st.active==='quality'?'balanced':'performance';
-            subbysAdaptiveSwitch(downgrade);st.slowCount=0;st.fastCount=0;
-        }else if(st.fastCount>=120 && now-st.lastSlow>90000 && now-st.lastSwitch>90000){
-            subbysAdaptiveSwitch(st.base);st.fastCount=0;st.slowCount=0;
+    function subbysPolicyRoomVisible(){
+        return !document.hidden&&window.CurrentScreen==='ChatRoom'&&window.ServerIsConnected!==false;
+    }
+    function subbysPolicyFrameBudget(){
+        return Math.min(subbysProfile().queueMs,isLowCpuMode()?3:Infinity);
+    }
+    function subbysPolicyResetEvidence(fps=true,workload=true){
+        const st=subbysAdaptiveState,signal=subbysPolicyState.fps;
+        if(workload){st.slowCount=0;st.fastCount=0;st.lastSlow=0;st.lastMeasurementAt=null;}
+        if(fps){signal.slow=0;signal.fast=0;signal.recent.length=0;}
+    }
+    function subbysPolicyEffectiveProfile(){
+        const st=subbysAdaptiveState,cfg=essentialsConfig();
+        if(cfg.safeMode)return 'performance';
+        if(!st.automatic)return st.base;
+        if(isLowCpuMode())return 'performance';
+        return SUBBYS_PROFILE_ORDER[Math.min(SUBBYS_PROFILE_ORDER.indexOf(st.base),
+            SUBBYS_PROFILE_ORDER.indexOf(st.workload))];
+    }
+    function subbysPolicyReconcile(reason){
+        const state=subbysPolicyState;
+        state.lastReason=reason;
+        subbysAdaptiveSwitch(subbysPolicyEffectiveProfile());
+    }
+    function subbysPolicyFpsEligible(){
+        const cfg=essentialsConfig();
+        return cfg.budget==='automatic'&&!cfg.manualModeLock&&!cfg.safeMode&&
+            subbysPolicyRoomVisible()&&typeof window.requestAnimationFrame==='function'&&
+            typeof window.cancelAnimationFrame==='function';
+    }
+    function subbysPolicyCooldown(now,ms){
+        return subbysPolicyState.lastAutoTransition===null||now-subbysPolicyState.lastAutoTransition>=ms;
+    }
+    function subbysPolicyMarkTransition(now,reason){
+        subbysPolicyState.lastAutoTransition=now;
+        subbysPolicyState.transitions++;
+        subbysPolicyResetEvidence();
+        subbysPolicyState.lastReason=reason;
+    }
+    // FPS pressure has priority when eligible. A single transition cooldown
+    // protects both dimensions and evidence is reset on every auto transition.
+    function subbysPolicyEvaluate(now){
+        const cfg=essentialsConfig(),state=subbysPolicyState,signal=state.fps,st=state.profile;
+        if(cfg.safeMode||!subbysPolicyRoomVisible())return;
+        if(subbysPolicyFpsEligible()){
+            if(signal.slow>=4&&!signal.owned&&!isLowCpuMode()&&subbysPolicyCooldown(now,90000)){
+                signal.owned=true;cfg.autoLow=true;essentialsSave();
+                subbysPolicyMarkTransition(now,'fps-pressure');
+                subbysApplyPerformanceMode('low','budget-auto');
+                subbysPolicyReconcile('fps-pressure');return;
+            }
+            if(signal.fast>=8&&signal.owned&&isLowCpuMode()&&subbysPolicyCooldown(now,120000)){
+                signal.owned=false;cfg.autoLow=false;essentialsSave();
+                subbysPolicyMarkTransition(now,'fps-recovered');
+                subbysApplyPerformanceMode('normal','budget-release');
+                subbysPolicyReconcile('fps-recovered');return;
+            }
+            if(signal.slow>=4)return; // do not upgrade into unresolved FPS pressure
+        }
+        // CPU mode is independent of explicit profile opt-in: manual Normal
+        // can still use local-cost automation if the user explicitly re-enables it.
+        if(!st.automatic||isLowCpuMode()||!subbysPolicyCooldown(now,90000))return;
+        const index=SUBBYS_PROFILE_ORDER.indexOf(st.workload),base=SUBBYS_PROFILE_ORDER.indexOf(st.base);
+        if(st.slowCount>=8&&index>0){
+            st.workload=SUBBYS_PROFILE_ORDER[index-1];
+            subbysPolicyMarkTransition(now,'addon-cost-pressure');subbysPolicyReconcile('addon-cost-pressure');
+        }else if(st.fastCount>=120&&index<base&&now-st.lastSlow>=90000){
+            st.workload=SUBBYS_PROFILE_ORDER[index+1];
+            subbysPolicyMarkTransition(now,'addon-cost-recovered');subbysPolicyReconcile('addon-cost-recovered');
         }
     }
+    function subbysAdaptiveSample(ms){
+        const st=subbysAdaptiveState;
+        if(!st.automatic||!subbysPolicyRoomVisible()||!Number.isFinite(ms)||ms<0||
+            isLowCpuMode()||essentialsConfig().safeMode)return;
+        const now=Date.now();
+        if(st.lastMeasurementAt!==null&&now-st.lastMeasurementAt<250)return;
+        st.lastMeasurementAt=now;st.measurements++;
+        if(ms>=10){st.slowCount++;st.fastCount=0;st.lastSlow=now;}
+        else if(ms<3){st.fastCount++;st.slowCount=Math.max(0,st.slowCount-1);}
+        else{st.fastCount=0;st.slowCount=Math.max(0,st.slowCount-1);}
+        subbysPolicyEvaluate(now);
+    }
+    function subbysPolicyFpsSample(fps){
+        if(!subbysPolicyFpsEligible()||!Number.isFinite(fps)||fps<=0)return false;
+        const signal=subbysPolicyState.fps;
+        signal.last=Math.min(120,Math.round(fps));signal.samples++;
+        signal.recent.push(signal.last);if(signal.recent.length>3)signal.recent.shift();
+        if(signal.recent.length===3){
+            const median=[...signal.recent].sort((a,b)=>a-b)[1];
+            if(median<24){signal.slow++;signal.fast=0;}
+            else if(median>50){signal.fast++;signal.slow=0;}
+            else{signal.slow=0;signal.fast=0;}
+            subbysPolicyEvaluate(Date.now());
+        }
+        return true;
+    }
     function subbysAdaptiveSet(profile,automatic=subbysAdaptiveState.automatic){
-        if(!SUBBYS_PROFILE_LEVELS[profile])return false;
-        subbysAdaptiveState.base=profile;subbysAdaptiveState.automatic=!!automatic;
-        subbysAdaptiveState.slowCount=0;subbysAdaptiveState.fastCount=0;
-        subbysAdaptivePersist();subbysAdaptiveSwitch(profile);
+        if(!SUBBYS_PROFILE_ORDER.includes(profile))return false;
+        if(essentialsConfig().safeMode)return subbysAdaptiveStatus();
+        const st=subbysAdaptiveState;
+        st.base=profile;st.workload=profile;st.automatic=!!automatic;
+        subbysPolicyResetEvidence();subbysAdaptivePersist();
+        subbysPolicyReconcile('profile-selected');
         return subbysAdaptiveStatus();
     }
     function subbysAdaptiveStatus(){return {version:VERSION,configured:subbysAdaptiveState.base,
         active:subbysAdaptiveState.active,automatic:subbysAdaptiveState.automatic,
-        settings:{...subbysProfile()},switches:subbysAdaptiveState.switches,
-        measurements:subbysAdaptiveState.measurements,lastSwitch:subbysAdaptiveState.lastSwitch||null,
-        independentOfBCFrameLimiter:true};}
+        workloadTarget:subbysAdaptiveState.workload,settings:{...subbysProfile()},
+        switches:subbysAdaptiveState.switches,measurements:subbysAdaptiveState.measurements,
+        lastSwitch:subbysAdaptiveState.lastSwitch||null,independentOfBCFrameLimiter:true};}
+    function subbysPolicyStatus(){
+        const cfg=essentialsConfig(),state=subbysPolicyState,signal=state.fps;
+        return {cpuMode:getFeatureSettings().performanceMode,manualModeLock:cfg.manualModeLock,
+            safeMode:cfg.safeMode,budget:cfg.budget,autoOwnsLow:signal.owned,
+            profile:subbysAdaptiveStatus(),frameBudgetMs:subbysPolicyFrameBudget(),
+            lastSampleFps:signal.last,recentFps:signal.recent.slice(),sampling:signal.sampling,
+            fpsSamples:signal.samples,rejectedSamples:signal.rejected,cancelledSamples:signal.cancelled,
+            fpsPressure:signal.slow,fpsRecovery:signal.fast,addonPressure:state.profile.slowCount,
+            addonRecovery:state.profile.fastCount,lastAutoTransition:state.lastAutoTransition,
+            transitions:state.transitions,lastReason:state.lastReason};
+    }
     window.SubbysAdaptivePerformance=Object.freeze({status:subbysAdaptiveStatus,
         setProfile:profile=>subbysAdaptiveSet(profile,false),
         setAutomatic:enabled=>subbysAdaptiveSet(subbysAdaptiveState.base,!!enabled),
         profiles:()=>({quality:{...SUBBYS_PROFILE_LEVELS.quality},
             balanced:{...SUBBYS_PROFILE_LEVELS.balanced},performance:{...SUBBYS_PROFILE_LEVELS.performance}})});
 
-    // One shared visual queue for optional DOM work. Native packet/render
-    // hooks still finish synchronously so BCX/WCE see the expected chat rows.
-    const subbysVisualWork={queue:[],scheduled:false,running:false,processed:0,
-        dropped:0,hiddenDeferrals:0,frames:0,maxFrameMs:0,errors:0};
+    // Cosmetic-only chat work. Native packet handlers, reactions and trusted
+    // sender styling remain synchronous. Separate lanes prevent history
+    // decoration from starving incoming chat, and coalesce duplicate requests.
+    const subbysVisualWork={live:new Map(),backfill:new Map(),root:null,handle:null,kind:null,
+        scheduled:false,running:false,generation:0,liveStreak:0,processed:0,dropped:0,
+        hiddenDeferrals:0,frames:0,maxFrameMs:0,errors:0,merged:0,overflowDrops:0,
+        staleDrops:0,resetDrops:0,peakPending:0,totalWaitMs:0,maxWaitMs:0};
+    const SUBBYS_VISUAL_CAPACITY=240;
+    function subbysVisualPendingCount(){
+        return subbysVisualWork.live.size+subbysVisualWork.backfill.size;
+    }
+    function subbysVisualCancelFrame(){
+        const work=subbysVisualWork;
+        ++work.generation;
+        if(work.handle!==null)subbysFrameCancel('chat','visual');
+        work.handle=null;work.kind=null;work.scheduled=false;
+    }
+    function subbysVisualReset(){
+        const work=subbysVisualWork,count=subbysVisualPendingCount();
+        subbysVisualCancelFrame();
+        work.live.clear();work.backfill.clear();work.root=null;work.liveStreak=0;
+        work.dropped+=count;work.resetDrops+=count;
+        return count;
+    }
     function subbysVisualSchedule(){
-        if(subbysVisualWork.scheduled||subbysVisualWork.running||!subbysVisualWork.queue.length)return;
-        if(document.hidden){subbysVisualWork.hiddenDeferrals++;return;}
-        subbysVisualWork.scheduled=true;
-        if(typeof window.requestAnimationFrame==='function')window.requestAnimationFrame(subbysVisualFlush);
-        else window.setTimeout(subbysVisualFlush,16);
+        const work=subbysVisualWork;
+        if(work.scheduled||work.running||!subbysVisualPendingCount())return;
+        if(document.hidden){work.hiddenDeferrals++;return;}
+        work.scheduled=true;
+        const generation=work.generation;
+        const flush=()=>{
+            if(generation!==work.generation)return;
+            work.handle=null;work.kind=null;work.scheduled=false;
+            subbysVisualFlush();
+        };
+        work.kind='coordinator';work.handle=subbysFrameRequest('chat','visual',flush,'interactive');
+    }
+    function subbysVisualTake(){
+        const work=subbysVisualWork;
+        // Persist the quota across frame boundaries, even on slow devices.
+        const useLive=work.live.size && (!work.backfill.size||work.liveStreak<4);
+        const lane=useLive?work.live:work.backfill;
+        const row=lane.keys().next().value;
+        if(!row)return null;
+        const job=lane.get(row);lane.delete(row);
+        work.liveStreak=useLive?Math.min(4,work.liveStreak+1):0;
+        return job;
     }
     function subbysVisualFlush(){
-        subbysVisualWork.scheduled=false;
-        if(document.hidden){subbysVisualWork.hiddenDeferrals++;return;}
-        subbysVisualWork.running=true;const start=performance.now();let batch=0;
-        const budget=subbysProfile().queueMs;
-        while(subbysVisualWork.queue.length&&batch<16&&performance.now()-start<budget){
-            const job=subbysVisualWork.queue.shift();
-            if(!job.row?.isConnected || Date.now()-job.at>12000){subbysVisualWork.dropped++;continue;}
-            try{job.callback();}catch(e){subbysVisualWork.errors++;
-                if(subbysVisualWork.errors<4)console.warn('[Subby visual queue]',e);}
-            batch++;subbysVisualWork.processed++;
+        const work=subbysVisualWork;
+        if(document.hidden){work.hiddenDeferrals++;return;}
+        if(window.CurrentScreen!=='ChatRoom'||window.ServerIsConnected===false||!work.root?.isConnected||
+            document.getElementById('TextAreaChatLog')!==work.root){
+            subbysVisualReset();return;
         }
-        const elapsed=performance.now()-start;
-        subbysVisualWork.maxFrameMs=Math.max(subbysVisualWork.maxFrameMs,elapsed);
-        subbysVisualWork.frames++;subbysVisualWork.running=false;
-        if(batch)subbysChatPerfMeasure('optionalVisualBatch',elapsed);
-        subbysVisualSchedule();
+        work.running=true;const start=performance.now();let batch=0,visited=0;
+        const budget=subbysProfile().queueMs,generation=work.generation;
+        try{
+            while(generation===work.generation&&subbysVisualPendingCount()&&visited<16&&
+                !document.hidden&&subbysFrameHasTime(start,budget)){
+                const job=subbysVisualTake();if(!job)break;
+                visited++;
+                if(!job.row.isConnected||!work.root?.contains(job.row)){
+                    work.dropped++;work.staleDrops++;continue;
+                }
+                const wait=Math.max(0,performance.now()-job.at);
+                work.totalWaitMs+=wait;work.maxWaitMs=Math.max(work.maxWaitMs,wait);
+                try{job.callback();}catch(e){work.errors++;
+                    if(work.errors<4)console.warn('[Subby visual queue]',e);}
+                batch++;work.processed++;
+            }
+        }finally{
+            const elapsed=performance.now()-start;
+            work.maxFrameMs=Math.max(work.maxFrameMs,elapsed);
+            work.frames++;work.running=false;
+            if(!subbysVisualPendingCount())work.root=null;
+            // Use the existing diagnostics; never add a polling loop.
+            try{if(batch)subbysChatPerfMeasure('optionalVisualBatch',elapsed);}
+            finally{subbysVisualSchedule();}
+        }
     }
-    function subbysVisualEnqueue(row,callback){
-        if(!(row instanceof Element)||typeof callback!=='function')return;
-        subbysVisualWork.queue.push({row,callback,at:Date.now()});
-        if(subbysVisualWork.queue.length>240){subbysVisualWork.queue.shift();subbysVisualWork.dropped++;}
-        subbysVisualSchedule();
+    function subbysVisualEnqueue(row,callback,laneName='live'){
+        if(!(row instanceof Element)||typeof callback!=='function'||!row.isConnected||
+            window.CurrentScreen!=='ChatRoom'||window.ServerIsConnected===false)return false;
+        const root=document.getElementById('TextAreaChatLog'),work=subbysVisualWork;
+        if(!root?.contains(row))return false;
+        if(work.root!==root){if(work.root)subbysVisualReset();work.root=root;}
+        const lane=laneName==='backfill'?work.backfill:work.live;
+        // A full public-row job also invokes the emote decorator. A standalone
+        // backfill may cover non-public rows, so keep those as separate work.
+        const publicRow=row.classList.contains('ChatMessageChat');
+        if(lane===work.backfill&&publicRow&&work.live.has(row)){work.merged++;return true;}
+        if(lane===work.live&&publicRow&&work.backfill.delete(row))work.merged++;
+        const previous=lane.get(row);
+        if(previous){previous.callback=callback;work.merged++;return true;}
+        if(subbysVisualPendingCount()>=SUBBYS_VISUAL_CAPACITY){
+            // History scanning cannot evict incoming work, even during floods.
+            if(lane===work.backfill&&!work.backfill.size){
+                work.dropped++;work.overflowDrops++;return false;
+            }
+            const evict=work.backfill.size?work.backfill:work.live;
+            evict.delete(evict.keys().next().value);
+            work.dropped++;work.overflowDrops++;
+        }
+        lane.set(row,{row,callback,at:performance.now()});
+        work.peakPending=Math.max(work.peakPending,subbysVisualPendingCount());
+        subbysVisualSchedule();return true;
     }
-    document.addEventListener('visibilitychange',()=>{if(!document.hidden)subbysVisualSchedule();},{passive:true});
+    document.addEventListener('visibilitychange',()=>{
+        if(document.hidden)subbysVisualCancelFrame();
+        else subbysVisualSchedule();
+    },{passive:true});
 
     const CHAT_GRADIENT_DIRECTIONS = Object.freeze(['right','down','diagonal','up']);
     const CHAT_GRADIENT_ANGLES = Object.freeze({right:'90deg',down:'180deg',diagonal:'135deg',up:'0deg'});
@@ -4820,14 +5181,23 @@ function SubbysPlushiesPageMain() {
         if(document.hidden||chatWhisperQueued||chatWhisperWorking||!chatWhisperPendingMembers.size)return;
         chatWhisperQueued=true;
         const scheduledToken=chatWhisperRefreshToken;
-        const schedule=!document.hidden&&typeof window.requestAnimationFrame==='function'?
-            window.requestAnimationFrame.bind(window):fn=>window.setTimeout(fn,20);
+        const schedule=fn=>{
+            const generation=chatWhisperRefreshToken;
+            return subbysFrameRequest('chat','whisper-style',()=>{
+                try{fn();}catch(e){
+                    if(generation===chatWhisperRefreshToken){
+                        chatWhisperQueued=false;chatWhisperWorking=false;chatStylePerfMetrics.queuedWhispers=0;
+                    }
+                    throw e;
+                }
+            },'background');
+        };
         schedule(()=>{
             if(scheduledToken!==chatWhisperRefreshToken)return;
             chatWhisperQueued=false;
             if(document.hidden)return;
             const root=document.getElementById('TextAreaChatLog');
-            if(!root)return;
+            if(window.CurrentScreen!=='ChatRoom'||!root?.isConnected)return;
             if(chatGradientState.root!==root)chatGradientReseed(root);
             const members=[...chatWhisperPendingMembers];chatWhisperPendingMembers.clear();
             const all=members.includes(0)||members.length>8;
@@ -4842,15 +5212,18 @@ function SubbysPlushiesPageMain() {
             subbysChatPerfState.refresh.whisperBatches++;
             let index=0;
             const flush=()=>{
+                if(token!==chatWhisperRefreshToken)return;
+                if(!root.isConnected||document.getElementById('TextAreaChatLog')!==root||
+                    window.CurrentScreen!=='ChatRoom'){
+                    chatWhisperWorking=false;chatStylePerfMetrics.queuedWhispers=0;
+                    chatWhisperSchedule();return;
+                }
                 if(document.hidden){
-                    chatWhisperWorking=false;
+                    chatWhisperWorking=false;chatStylePerfMetrics.queuedWhispers=0;
                     chatWhisperPendingMembers.add(0);return;
                 }
-                if(token!==chatWhisperRefreshToken||!root.isConnected){
-                    chatWhisperWorking=false;chatWhisperSchedule();return;
-                }
                 const start=performance.now();let n=0;
-                while(index<rows.length&&n<18&&performance.now()-start<5){
+                while(index<rows.length&&n<18&&subbysFrameHasTime(start,5)){
                     chatWhisperDecorate(rows[index++]);n++;
                 }
                 if(n)chatScrollQueue('whisper-backfill');
@@ -4909,8 +5282,8 @@ function SubbysPlushiesPageMain() {
     }
     function chatScrollDetach(){
         chatScrollCancelScheduled();
-        chatScrollState.observer?.disconnect();chatScrollState.observer=null;
-        chatScrollState.resize?.disconnect();chatScrollState.resize=null;
+        subbysLifecycle.clear('chat-scroll-observers');
+        chatScrollState.observer=null;chatScrollState.resize=null;
         if(chatScrollState.scroller){
             const el=chatScrollState.scroller;
             el.removeEventListener('scroll',chatScrollOnScroll);
@@ -5016,12 +5389,16 @@ function SubbysPlushiesPageMain() {
                 if(appended){chatScrollObserveLastRow();chatScrollQueue('native-or-addon-append');}
             });
             chatScrollState.observer.observe(root,{childList:true});
+            const observer=chatScrollState.observer;
+            subbysLifecycle.adopt('chat-scroll-observers','children','observer',()=>observer.disconnect());
         }
         if(typeof ResizeObserver==='function'){
             chatScrollState.resize=new ResizeObserver(()=>{
                 chatScrollState.layoutChanges++;
                 if(chatScrollState.pinned)chatScrollQueue('layout-change');
             });
+            const observer=chatScrollState.resize;
+            subbysLifecycle.adopt('chat-scroll-observers','resize','resize-observer',()=>observer.disconnect());
             chatScrollState.resize.observe(scroller);
             if(root!==scroller)chatScrollState.resize.observe(root);
             chatScrollObserveLastRow();
@@ -5464,8 +5841,7 @@ function SubbysPlushiesPageMain() {
         chatSharedCssDirty=true;
         if(document.hidden||chatSharedCssQueued)return;
         chatSharedCssQueued=true;
-        const schedule=!document.hidden&&typeof window.requestAnimationFrame==='function'?
-            window.requestAnimationFrame.bind(window):fn=>window.setTimeout(fn,20);
+        const schedule=fn=>subbysFrameRequest('chat','shared-css',fn,'interactive');
         schedule(()=>{
             chatSharedCssQueued=false;
             if(!document.hidden)chatSharedCssApplyNow();
@@ -5474,10 +5850,9 @@ function SubbysPlushiesPageMain() {
     const subbysCacheMetrics={roomResets:0,workDiscarded:0};
     function chatSharedResetRoomStyles(){
         subbysCacheMetrics.roomResets++;
-        subbysCacheMetrics.workDiscarded+=subbysVisualWork.queue.length;
-        // Room-scoped visual work must not retain detached messages.
-        subbysVisualWork.dropped+=subbysVisualWork.queue.length;
-        subbysVisualWork.queue.length=0;
+        subbysCacheMetrics.workDiscarded+=subbysVisualReset();
+        subbysFrameCoordinator.clear('chat');chatSharedCssQueued=false;
+        essentialsColorResetRoomWork();
         for(const map of Object.values(chatSharedRules))map.clear();
         chatSharedCssText='';chatSharedCssDirty=false;
         if(chatSharedCssNode?.isConnected)chatSharedCssNode.textContent='';
@@ -5487,6 +5862,7 @@ function SubbysPlushiesPageMain() {
         chatStylePendingMembers.clear();chatWhisperPendingMembers.clear();
         chatStyleRefreshQueued=false;chatStyleRefreshWorking=false;chatStyleWantWhispers=false;
         chatWhisperQueued=false;chatWhisperWorking=false;
+        chatStylePerfMetrics.queuedPublic=0;chatStylePerfMetrics.queuedWhispers=0;
     }
     function chatSharedRule(kind,member,palette){
         const id=Number(member);
@@ -5976,14 +6352,23 @@ function SubbysPlushiesPageMain() {
         if(document.hidden||chatStyleRefreshQueued||chatStyleRefreshWorking||!chatStylePendingMembers.size)return;
         chatStyleRefreshQueued=true;
         const scheduledToken=chatStyleRefreshToken;
-        const schedule=!document.hidden&&typeof window.requestAnimationFrame==='function'?
-            window.requestAnimationFrame.bind(window):fn=>window.setTimeout(fn,20);
+        const schedule=fn=>{
+            const generation=chatStyleRefreshToken;
+            return subbysFrameRequest('chat','public-style',()=>{
+                try{fn();}catch(e){
+                    if(generation===chatStyleRefreshToken){
+                        chatStyleRefreshQueued=false;chatStyleRefreshWorking=false;chatStylePerfMetrics.queuedPublic=0;
+                    }
+                    throw e;
+                }
+            },'background');
+        };
         schedule(()=>{
             if(scheduledToken!==chatStyleRefreshToken)return;
             chatStyleRefreshQueued=false;
             if(document.hidden)return;
             const root=document.getElementById('TextAreaChatLog');
-            if(!root || !chatStyleViewAllowed())return;
+            if(window.CurrentScreen!=='ChatRoom'||!root?.isConnected||!chatStyleViewAllowed())return;
             const members=[...chatStylePendingMembers];chatStylePendingMembers.clear();
             const refreshWhispers=chatStyleWantWhispers;chatStyleWantWhispers=false;
             const all=members.includes(0)||members.length>8;
@@ -5995,15 +6380,18 @@ function SubbysPlushiesPageMain() {
             chatStyleRefreshWorking=true;
             subbysChatPerfState.refresh.publicBatches++;
             const flush=()=>{
+                if(token!==chatStyleRefreshToken)return;
+                if(!root.isConnected||document.getElementById('TextAreaChatLog')!==root||
+                    window.CurrentScreen!=='ChatRoom'){
+                    chatStyleRefreshWorking=false;chatStylePerfMetrics.queuedPublic=0;
+                    chatStyleScheduleRefresh();return;
+                }
                 if(document.hidden){
-                    chatStyleRefreshWorking=false;
+                    chatStyleRefreshWorking=false;chatStylePerfMetrics.queuedPublic=0;
                     chatStylePendingMembers.add(0);if(refreshWhispers)chatStyleWantWhispers=true;return;
                 }
-                if(token!==chatStyleRefreshToken||!root.isConnected){
-                    chatStyleRefreshWorking=false;chatStyleScheduleRefresh();return;
-                }
                 const start=performance.now();let n=0;
-                while(index<rows.length&&n<18&&performance.now()-start<5){
+                while(index<rows.length&&n<18&&subbysFrameHasTime(start,5)){
                     chatStyleDecorate(rows[index++]);n++;
                 }
                 if(n)chatScrollQueue('palette-backfill');
@@ -6028,6 +6416,7 @@ function SubbysPlushiesPageMain() {
         chatStyleSyncPerformance();
         if(!chatStyleViewAllowed()){
             ++chatStyleRefreshToken;
+            subbysFrameCancel('chat','public-style');
             chatStylePendingMembers.clear();chatStyleWantWhispers=false;
             chatStyleRefreshQueued=false;chatStyleRefreshWorking=false;
             chatStylePerfMetrics.queuedPublic=0;
@@ -6036,6 +6425,7 @@ function SubbysPlushiesPageMain() {
                 // Preserve the existing immediate off-mode reset: this is
                 // a user-visible toggle, not an unbounded background scan.
                 ++chatWhisperRefreshToken;
+                subbysFrameCancel('chat','whisper-style');
                 chatWhisperPendingMembers.clear();chatWhisperQueued=false;chatWhisperWorking=false;
                 for(const row of root.querySelectorAll('.ChatMessageWhisper.SubbysWhisperTheme,.ChatMessageWhisper.SubbysWhisperNameColors'))
                     chatWhisperDecorate(row);
@@ -6244,25 +6634,8 @@ function SubbysPlushiesPageMain() {
         }
         return true;
     }
-    function setPerformanceMode(mode, origin = 'manual') {
-        const normalized=String(mode || '').trim().toLowerCase();
-        const next=normalized==='low'||normalized==='low cpu'||normalized==='lowcpu'?'low':'normal';
-        const settings=getFeatureSettings();
-        if(origin==='budget-auto' && (essentialsConfig().budget!=='automatic' ||
-            essentialsConfig().manualModeLock || essentialsConfig().safeMode))return settings.performanceMode;
-        if(origin==='manual'){
-            const config=essentialsConfig();
-            config.manualModeLock=true;
-            if(subbysAdaptiveState.automatic){subbysAdaptiveState.automatic=false;subbysAdaptivePersist();}
-            config.budget='off'; // Auto FPS switching never overrides explicit selection.
-            config.autoLow=false;
-            essentialsAutoOwnsLow=false;
-            essentialsBudgetSlow=essentialsBudgetFast=0;
-            essentialsBudgetRecent.length=0;
-            if(essentialsBudgetTimer!==null){window.clearInterval(essentialsBudgetTimer);essentialsBudgetTimer=null;}
-            essentialsSave();
-        }
-        const changed=settings.performanceMode!==next;
+    function subbysApplyPerformanceMode(next,origin){
+        const settings=getFeatureSettings(),changed=settings.performanceMode!==next;
         settings.performanceMode=next;
         if(changed){
             writeLocalJSON(FEATURE_SETTINGS_STORAGE_KEY,settings);
@@ -6272,8 +6645,31 @@ function SubbysPlushiesPageMain() {
             chatStyleSyncPerformance();
             emitPluginApiEvent('performance',{mode:next});
         }
+        subbysPolicyReconcile(origin);
         if(extensionsPanelElement?.isConnected&&(changed||origin==='manual'))renderExtensionsPanel();
         return next;
+    }
+    function setPerformanceMode(mode, origin = 'manual') {
+        const normalized=String(mode || '').trim().toLowerCase();
+        const next=normalized==='low'||normalized==='low cpu'||normalized==='lowcpu'?'low':'normal';
+        const cfg=essentialsConfig();
+        // Safe mode is a temporary override. Only its own entry/exit path
+        // changes effective CPU mode; explicit user choices remain saved.
+        if(cfg.safeMode)return getFeatureSettings().performanceMode;
+        if(origin==='manual'){
+            cfg.manualModeLock=true;cfg.budget='off';cfg.autoLow=false;
+            subbysPolicyState.fps.owned=false;subbysPolicyStopBudget();
+            subbysAdaptiveState.automatic=false;
+            subbysAdaptiveState.workload=subbysAdaptiveState.base;
+            subbysPolicyResetEvidence();subbysAdaptivePersist();essentialsSave();
+            return subbysApplyPerformanceMode(next,'manual');
+        }
+        // Legacy internal calls may not bypass the arbiter's CPU ownership.
+        if(origin==='budget-auto'&&next==='low'&&subbysPolicyFpsEligible()&&
+            subbysPolicyState.fps.owned)return subbysApplyPerformanceMode(next,origin);
+        if(origin==='budget-release'&&next==='normal'&&!cfg.manualModeLock&&
+            !subbysPolicyState.fps.owned)return subbysApplyPerformanceMode(next,origin);
+        return getFeatureSettings().performanceMode;
     }
     function toggleFeatureSetting(key) {
         const settings = getFeatureSettings();
@@ -8993,6 +9389,7 @@ function SubbysPlushiesPageMain() {
         for (const member of [...chatStyleRemote.keys()]) if(!present.has(member)) chatStyleRemote.delete(member);
         for (const member of [...chatWhisperRemote.keys()]) if(!present.has(member)) chatWhisperRemote.delete(member);
         for (const member of [...chatStylePresenceAcknowledged]) if(!present.has(member)) chatStylePresenceAcknowledged.delete(member);
+        pruneNativePresenceRoomCaches(present);
     }
     function characterHasAddonPresence(C) {
         if (!C) return false;
@@ -9320,6 +9717,8 @@ function SubbysPlushiesPageMain() {
         document.addEventListener("visibilitychange", () => {
             if (document.hidden) {
                 nativePresenceHoverPointer = null;
+                subbysFrameCancel('presence','overlay');nativePresenceOverlayWorkRaf=0;
+                nativePresencePendingOverlayWork.clear();gameSpeedClearRemotePositions();
                 if (gameSpeedHoverDelayTimer != null) clearTimeout(gameSpeedHoverDelayTimer);
                 gameSpeedHoverDelayTimer = null;
             }
@@ -9354,6 +9753,26 @@ function SubbysPlushiesPageMain() {
         nativePresenceDomBadges.set(key, image);
         return image;
     }
+    function pruneNativePresenceRoomCaches(present){
+        const keep=key=>key==='player'?!!window.Player:
+            typeof key==='string'&&key.startsWith('member:')&&present.has(Number(key.slice(7)));
+        for(const map of [nativePresenceCaptureTimes,nativePresenceEffectProbeTimes])
+            for(const key of map.keys())if(!keep(key))map.delete(key);
+        for(const member of lastCharacterChatRoomDraw.keys())
+            if(!present.has(member))lastCharacterChatRoomDraw.delete(member);
+        for(const [key,entry] of nativePresencePendingOverlayWork){
+            if(entry?.C!==window.Player&&!present.has(Number(entry?.C?.MemberNumber)))
+                nativePresencePendingOverlayWork.delete(key);
+        }
+        for(const [key,image] of nativePresenceDomBadges){
+            if(!keep(key)){
+                image?.remove?.();nativePresenceDomBadges.delete(key);
+                if(nativePresenceHoveredKey===key)nativePresenceHoveredKey=null;
+            }
+        }
+        // Rebuild membership on the next sampled draw following join/leave.
+        nativePresenceRosterExpires=0;
+    }
     function hideNativePresenceDomBadges(remove = false) {
         for (const [key, image] of nativePresenceDomBadges) {
             if (!image) {
@@ -9372,6 +9791,17 @@ function SubbysPlushiesPageMain() {
             nativePresenceBadgePruneTimer = null;
             nativePresenceHoverPointer = null;
             nativePresenceHoveredKey = null;
+            subbysFrameCoordinator.clear('presence');
+            nativePresenceOverlayWorkRaf=0;
+            gameSpeedClearRemotePositions();
+            if(nativePresenceHoverFrame)window.cancelAnimationFrame?.(nativePresenceHoverFrame);
+            nativePresenceHoverFrame=0;
+            if(gameSpeedHoverDelayTimer!==null)window.clearTimeout(gameSpeedHoverDelayTimer);
+            gameSpeedHoverDelayTimer=null;
+            nativePresenceRosterSource=null;nativePresenceRosterExpires=0;
+            nativePresenceRoomMembers.clear();
+            nativePresenceDrawSampleAt=new WeakMap();
+            lastNativePresenceOverlayContext=null;
             nativePresencePendingOverlayWork.clear();
             nativePresenceCaptureTimes.clear();
             nativePresenceEffectProbeTimes.clear();
@@ -9432,14 +9862,15 @@ function SubbysPlushiesPageMain() {
             hideNativePresenceDomBadges(false);
             return;
         }
-        const pending = [...nativePresencePendingOverlayWork.values()];
-        nativePresencePendingOverlayWork.clear();
-        for (const entry of pending) {
+        const started=performance.now();let visited=0;
+        while(nativePresencePendingOverlayWork.size&&visited<8&&subbysFrameHasTime(started,4)){
+            const key=nativePresencePendingOverlayWork.keys().next().value;
+            const entry=nativePresencePendingOverlayWork.get(key);
+            nativePresencePendingOverlayWork.delete(key);visited++;
             const C = entry?.C;
             const placement = entry?.placement;
             if (!C || !placement) continue;
             try {
-                rememberVisibleOverlayPlacement(C, placement);
                 refreshCharacterPlushOverlaysFromNativeOverlay(C, placement);
                 if (addonPresenceCharacterVisible(C)) positionNativePresenceDomBadge(C, placement);
             } catch (e) {
@@ -9453,6 +9884,8 @@ function SubbysPlushiesPageMain() {
             flushNativePresenceOverlayWork.lastPruneAt = now;
             pruneNativePresenceDomBadges();
         }
+        if(nativePresencePendingOverlayWork.size)
+            nativePresenceOverlayWorkRaf=subbysFrameRequest('presence','overlay',flushNativePresenceOverlayWork,'interactive');
     }
     function pruneNativePresenceDomBadges() {
         const inRoom = window.CurrentScreen === "ChatRoom" && !document.hidden &&
@@ -9485,11 +9918,13 @@ function SubbysPlushiesPageMain() {
         }, 1500);
     }
     function queueNativePresenceOverlayWork(C, placement) {
-        if (!C || !placement || !plushScreenVisible()) return false;
+        if (!C || !placement || document.hidden || window.CurrentScreen!=='ChatRoom') return false;
+        // Only the scheduled flush reads canvas geometry; no per-character
+        // getBoundingClientRect() while inside the native DrawCharacter hook.
         const key = nativePresenceBadgeKey(C) || C;
         nativePresencePendingOverlayWork.set(key, { C, placement });
         if (!nativePresenceOverlayWorkRaf) {
-            nativePresenceOverlayWorkRaf = requestAnimationFrame(flushNativePresenceOverlayWork);
+            nativePresenceOverlayWorkRaf = subbysFrameRequest('presence','overlay',flushNativePresenceOverlayWork,'interactive');
         }
         return true;
     }
@@ -9506,27 +9941,39 @@ function SubbysPlushiesPageMain() {
     }
     const gameSpeedRemotePositions = new Set();
     let gameSpeedRemotePositionsFrame = 0;
+    let gameSpeedRemotePositionGeneration=0;
     function gameSpeedQueueRemotePosition(member) {
         if (!gameSpeedEnabled()) {
-            requestAnimationFrame(() => positionRemotePlushEmote(member));
+            const generation=gameSpeedRemotePositionGeneration;
+            requestAnimationFrame(()=>{
+                if(generation===gameSpeedRemotePositionGeneration&&!document.hidden&&window.CurrentScreen==='ChatRoom')
+                    positionRemotePlushEmote(member);
+            });
             return;
         }
         gameSpeedMetrics.remoteRepositionRequests++;
         gameSpeedRemotePositions.add(member);
-        if (gameSpeedRemotePositionsFrame) return;
-        gameSpeedRemotePositionsFrame = requestAnimationFrame(() => {
-            gameSpeedRemotePositionsFrame = 0;
-            if (window.CurrentScreen !== 'ChatRoom' || document.hidden) {
-                gameSpeedRemotePositions.clear(); return;
-            }
-            const members = [...gameSpeedRemotePositions];
-            gameSpeedRemotePositions.clear();
-            gameSpeedMetrics.remoteRepositionBatches++;
-            for (const id of members) positionRemotePlushEmote(id);
-        });
+        if (!gameSpeedRemotePositionsFrame)
+            gameSpeedRemotePositionsFrame=subbysFrameRequest('presence','remote-position',gameSpeedFlushRemotePositions,'interactive');
+    }
+    function gameSpeedFlushRemotePositions(){
+        gameSpeedRemotePositionsFrame=0;
+        if(window.CurrentScreen!=='ChatRoom'||document.hidden||window.ServerIsConnected===false){
+            gameSpeedRemotePositions.clear();return;
+        }
+        const start=performance.now();let visited=0;
+        gameSpeedMetrics.remoteRepositionBatches++;
+        while(gameSpeedRemotePositions.size&&visited<8&&subbysFrameHasTime(start,4)){
+            const member=gameSpeedRemotePositions.values().next().value;
+            gameSpeedRemotePositions.delete(member);visited++;
+            try{positionRemotePlushEmote(member);}catch(e){warn('Remote overlay reposition failed:',e);}
+        }
+        if(gameSpeedRemotePositions.size)
+            gameSpeedRemotePositionsFrame=subbysFrameRequest('presence','remote-position',gameSpeedFlushRemotePositions,'interactive');
     }
     function gameSpeedClearRemotePositions() {
-        if (gameSpeedRemotePositionsFrame) cancelAnimationFrame(gameSpeedRemotePositionsFrame);
+        ++gameSpeedRemotePositionGeneration;
+        subbysFrameCancel('presence','remote-position');
         gameSpeedRemotePositionsFrame = 0;
         gameSpeedRemotePositions.clear();
     }
@@ -9574,7 +10021,7 @@ function SubbysPlushiesPageMain() {
         }, delay);
         return true;
     }
-    const nativePresenceDrawSampleAt=new WeakMap();
+    let nativePresenceDrawSampleAt=new WeakMap();
     let nativePresenceProfileClients=0; // Timings only during an explicit sampleRender().
 
     // Times for the 10 Hz samples are CUMULATIVE since startup, not for the
@@ -9587,14 +10034,18 @@ function SubbysPlushiesPageMain() {
         maxDownstreamMs:0,maxHookMs:0,queuedOverlays:0};
     let nativePresenceRosterExpires = 0;
     let nativePresenceRosterSource = null;
-    let nativePresenceRoomMembers = new Set();
+    const nativePresenceRoomMembers = new Set();
     function nativePresenceMemberInRoom(member) {
         if (!Number.isFinite(member)) return false;
         const roster = window.ChatRoomCharacter;
         if (!Array.isArray(roster)) return false;
         const now = Date.now();
         if (roster !== nativePresenceRosterSource || now >= nativePresenceRosterExpires) {
-            nativePresenceRoomMembers = new Set(roster.map(C=>Number(C?.MemberNumber)).filter(Number.isFinite));
+            nativePresenceRoomMembers.clear();
+            for (const C of roster) {
+                const id = Number(C?.MemberNumber);
+                if (Number.isFinite(id)) nativePresenceRoomMembers.add(id);
+            }
             nativePresenceRosterSource = roster;
             nativePresenceRosterExpires = now + 500;
             nativePresenceDrawMetrics.rosterRefreshes++;
@@ -9724,7 +10175,14 @@ function SubbysPlushiesPageMain() {
         pendingPlushLoads: renderImagePromises.size, pendingActionIcons: actionIconLoads.size, pendingCanvasRedraws: dirtyPlushCharacters.size,
         activePresenceBadges: nativePresenceDomBadges.size,
         queuedPresenceDraws: nativePresencePendingOverlayWork.size,
+        presenceCacheEntries:{placements:lastCharacterChatRoomDraw.size,captureTimes:nativePresenceCaptureTimes.size,
+            effectProbes:nativePresenceEffectProbeTimes.size},
         cachedLore: (gitDataState.loadedFiles || []).includes("lore.json"),
+        privateCaches: {
+            nativePng:r133NativePngCacheStatus(), overlayImages:canvasOverlayImageCache.size,
+            trackedLazySources:lazyNativeImageElementsBySource.size,
+            trackedLazyElements:Array.from(lazyNativeImageElementsBySource.values()).reduce((n,images)=>n+images.size,0)
+        },
     });
     window.SubbysMaxPerformanceDiag=Object.freeze({
         status:()=>({version:VERSION,quickReaction:{...quickReactionPerfMetrics,
@@ -9738,17 +10196,42 @@ function SubbysPlushiesPageMain() {
             if(document.hidden||typeof window.requestAnimationFrame!=='function'){
                 resolve({error:'Chat tab must be visible for an FPS sample'});return;
             }
-            let first=0,last=0,frames=0,longGaps=0,worst=0;
-            const tick=time=>{
-                if(!first)first=time;
-                if(last){const gap=time-last;worst=Math.max(worst,gap);if(gap>50)longGaps++;}
-                last=time;frames++;
-                if(time-first<limit){requestAnimationFrame(tick);return;}
-                resolve({durationMs:Math.round(time-first),fps:Math.round(1000*(frames-1)/Math.max(1,time-first)),
-                    framesOver50ms:longGaps,worstFrameGapMs:Math.round(worst*10)/10,
-                    note:'Total game FPS, not a per-addon attribution'});
+            let first=null,last=null,frames=0,longGaps=0,worst=0;
+            let frameId=null,timeoutId=null,finished=false;
+            const gaps=[];
+            const finish=result=>{
+                if(finished)return;
+                finished=true;
+                if(frameId!==null)window.cancelAnimationFrame(frameId);
+                if(timeoutId!==null)window.clearTimeout(timeoutId);
+                document.removeEventListener('visibilitychange',visibility);
+                resolve(result);
             };
-            requestAnimationFrame(tick);
+            const visibility=()=>{
+                if(document.hidden)finish({error:'FPS sample cancelled: tab became hidden'});
+            };
+            const tick=time=>{
+                frameId=null;
+                if(finished)return;
+                if(document.hidden){visibility();return;}
+                if(first===null)first=time;
+                if(last!==null){
+                    const gap=time-last;
+                    worst=Math.max(worst,gap);if(gap>50)longGaps++;
+                    gaps.push(gap);
+                }
+                last=time;frames++;
+                if(time-first<limit){frameId=window.requestAnimationFrame(tick);return;}
+                gaps.sort((a,b)=>a-b);
+                const pct=p=>gaps.length?Math.round(gaps[Math.ceil(gaps.length*p)-1]*10)/10:null;
+                finish({durationMs:Math.round(time-first),fps:Math.round(1000*(frames-1)/Math.max(1,time-first)),
+                    framesOver50ms:longGaps,worstFrameGapMs:Math.round(worst*10)/10,
+                    p50FrameMs:pct(.5),p95FrameMs:pct(.95),p99FrameMs:pct(.99),
+                    note:'Browser animation-frame cadence, not a per-addon or native game FPS attribution'});
+            };
+            document.addEventListener('visibilitychange',visibility);
+            timeoutId=window.setTimeout(()=>finish({error:'FPS sample timed out'}),limit+5000);
+            frameId=window.requestAnimationFrame(tick);
         }),
         // Compare the same five-second period instead of lifetime counters.
         // Does not disable any features or third-party render hooks.
@@ -9763,7 +10246,7 @@ function SubbysPlushiesPageMain() {
             const delta=Object.fromEntries(counters.map(k=>[k,
                 Math.round(1000*(nativePresenceDrawMetrics[k]-start[k]))/1000]));
             const count=Math.max(1,delta.profiledSamples);
-            return {version:VERSION,fps,draw:{...delta,
+            return {version:VERSION,fps,complete:!fps?.error,draw:{...delta,
                 downstreamMeanMs:Math.round(1000*delta.downstreamMs/count)/1000,
                 subbysHookMeanMs:Math.round(1000*delta.hookMs/count)/1000,
                 downstreamSharePercent:Math.round(1000*delta.downstreamMs/Math.max(0.001,delta.totalMs))/10,
@@ -9976,6 +10459,7 @@ function SubbysPlushiesPageMain() {
             }
             syncHugTightlyActivityAvailability("tab visible");
             scheduleActivityIntegrityCheck();
+            scheduleDirtyPlushRender(); // resume artwork redraws deferred while hidden
             if (!installedHooks.has("ChatRoomAppendChat")) ensureOfferChatObserver("tab visible fallback");
             refreshDragToggleButton();
             refreshRoomMascotOverlay();
@@ -15326,7 +15810,7 @@ function SubbysPlushiesPageMain() {
         {name:'Performance & Improvements',group:'Performance',summary:'All CPU, rendering and optimization controls in one place.',tab:'settings',sub:'performance',tags:'speed lag frame fps game slow'},
         {name:'Low CPU mode',group:'Performance',summary:'Choose Normal or Low CPU for optional addon animations.',tab:'settings',sub:'performance',section:'Performance mode',tags:'battery fps'},
         {name:'Long-chat paint skipping',group:'Performance',summary:'Render long chat logs more efficiently; can be turned off.',tab:'settings',sub:'performance',section:'Performance mode',tags:'scroll content visibility lag messages'},
-        {name:'Performance Budget Manager',group:'Performance',summary:'Set quality profiles and optional automatic adjustment.',tab:'settings',sub:'performance',section:'Performance Budget Manager',tags:'balanced quality adaptive profile fps'},
+        {name:'Performance Engine 2.0',group:'Performance',summary:'Set quality profiles and optional automatic adjustment.',tab:'settings',sub:'performance',section:'Performance Engine 2.0',tags:'balanced quality adaptive profile fps'},
         {name:'Addon Safe Mode',group:'Performance',summary:'Temporarily pause optional effects to troubleshoot conflicts.',tab:'settings',sub:'performance',section:'Addon Safe Mode',tags:'troubleshoot disable addons'},
         {name:'Menu layout & themes',group:'Appearance & layout',summary:'Change menu density, kitten/classic UI and visual themes.',tab:'settings',sub:'layout',tags:'colors resize interface classic book'},
         {name:'Interface size & zoom',group:'Appearance & layout',summary:'Adjust UI scale and calibrate browser zoom.',tab:'settings',sub:'layout',section:'Zoom-independent interface sizing',tags:'font text browser resolution'},
@@ -15851,11 +16335,11 @@ function SubbysPlushiesPageMain() {
                     experimentalChatPaint: !gameSpeedConfig().experimentalChatPaint
                 })));
         container.appendChild(performance);
-        const perf=makeExtensionsSection('Performance Budget Manager');
-        perf.append(essentialsH('p','Optional 1.5-second sampling every 12 seconds, with three-sample smoothing and cooldowns. Manual Normal / Low CPU choices stay locked until Automatic is explicitly enabled. FPS is an estimate, not a GPU benchmark.',{fontSize:'12px',color:getExtensionsStyle().muted}));
+        const perf=makeExtensionsSection('Performance Engine 2.0');
+        perf.append(essentialsH('p','One local policy for optional 1.5-second FPS sampling in visible rooms and addon workload. Manual CPU choices stay locked until Automatic is explicitly enabled. Profile automation is a separate opt-in. Browser frame cadence is not native game FPS. Safe mode temporarily locks policy controls.',{fontSize:'12px',color:getExtensionsStyle().muted}));
         const prow=essentialsH('div',null,{display:'flex',gap:'6px',flexWrap:'wrap'});
         for(const [id,label] of [['off','Off'],['automatic','Automatic']])prow.append(makeExtensionsButton(label,()=>essentialsSetBudget(id),{active:essentialsConfig().budget===id}));
-        perf.append(prow,essentialsH('p',`Last sample: ${essentialsBudgetLastFps||'—'} FPS · Current mode: ${getFeatureSettings().performanceMode}`,{fontSize:'12px',color:getExtensionsStyle().muted}));
+        perf.append(prow,essentialsH('p',`Last sample: ${subbysPolicyState.fps.last||'—'} FPS · Current mode: ${getFeatureSettings().performanceMode}`,{fontSize:'12px',color:getExtensionsStyle().muted}));
         const profileRow=essentialsH('div',null,{display:'flex',flexWrap:'wrap',gap:'6px',marginTop:'12px'});
         for(const [name,label] of [['quality','Quality'],['balanced','Balanced'],['performance','Performance']])
             profileRow.append(makeExtensionsButton(label,()=>{
@@ -15867,6 +16351,12 @@ function SubbysPlushiesPageMain() {
             renderExtensionsPanel();
         },{active:subbysAdaptiveState.automatic});
         perf.append(adaptiveToggle,essentialsH('p',`Active: ${subbysAdaptiveState.active} · Reaction rows: ${subbysProfile().reactions} · Emotes/message: ${subbysProfile().emotes}`,{fontSize:'12px',color:getExtensionsStyle().muted}));
+        perf.append(extensionsSettingRow('Shared cosmetic frame budget',
+            'Coordinate chat decoration, history refreshes, presence overlays and addon redraws in one local budget. Turn off the shared ceiling for troubleshooting; native BC and other addons are never throttled.',
+            perfEnabled('frameBudget'),()=>{perfSetFeature('frameBudget',!perfEnabled('frameBudget'));renderExtensionsPanel();}));
+        const budgetStatus=subbysPolicyStatus();
+        perf.append(essentialsH('p',`Cosmetic frame budget: ${perfEnabled('frameBudget')?budgetStatus.frameBudgetMs+' ms':'per-task only'} · Last policy decision: ${budgetStatus.lastReason}`,
+            {fontSize:'12px',color:getExtensionsStyle().muted}));
         const latestPerfWarning=subbysChatPerfState.warnings.at(-1);
         if(latestPerfWarning)perf.append(essentialsH('p',`Last Essentials performance warning: ${latestPerfWarning.message}`,{fontSize:'12px',color:'#E9B97F'}));
         container.append(perf);
@@ -17900,6 +18390,8 @@ function SubbysPlushiesPageMain() {
         refresh:{publicBatches:0,whisperBatches:0,mergedPublic:0,mergedWhisper:0},
         samples:Object.create(null),warnings:[],lastWarning:Object.create(null)
     };
+    const subbysChatPerfLimits=Object.freeze({publicStyle:5,whisperStyle:5,emoteRow:5,colorRefresh:12,
+        styleBackfill:12,panelRender:20,outfitMonitor:12,optionalVisualBatch:8,reactionPurge:5,highlightRow:5});
     function subbysChatPerfMeasure(name,ms){
         if(!Number.isFinite(ms)||ms<0)return;
         const rec=subbysChatPerfState.samples[name]||
@@ -17907,9 +18399,7 @@ function SubbysPlushiesPageMain() {
         rec.samples++;rec.totalMs+=ms;rec.maxMs=Math.max(rec.maxMs,ms);
         // Warnings only after multiple slow operations, with a two-minute quiet
         // period per path. Thresholds are warning heuristics, not FPS evidence.
-        const limit={publicStyle:5,whisperStyle:5,emoteRow:5,colorRefresh:12,styleBackfill:12,
-            panelRender:20,outfitMonitor:12,optionalVisualBatch:8,
-            reactionPurge:5,highlightRow:5}[name]||8;
+        const limit=subbysChatPerfLimits[name]||8;
         if(ms>=limit)rec.slow++;
         if(name!=='optionalVisualBatch')subbysAdaptiveSample(ms);
         const now=Date.now();
@@ -17942,8 +18432,14 @@ function SubbysPlushiesPageMain() {
             dispatch:{...subbysChatDispatchStats},
             cache:{...subbysCacheMetrics,sharedCssMembers:Object.values(chatSharedRules).reduce((n,m)=>n+m.size,0),
                 sharedCssWrites:chatSharedPaletteMetrics.writes},
-            visualQueue:{pending:subbysVisualWork.queue.length,processed:subbysVisualWork.processed,
-                dropped:subbysVisualWork.dropped,hiddenDeferrals:subbysVisualWork.hiddenDeferrals,
+            visualQueue:{pending:subbysVisualPendingCount(),live:subbysVisualWork.live.size,
+                backfill:subbysVisualWork.backfill.size,peakPending:subbysVisualWork.peakPending,
+                capacity:SUBBYS_VISUAL_CAPACITY,processed:subbysVisualWork.processed,
+                merged:subbysVisualWork.merged,dropped:subbysVisualWork.dropped,
+                overflowDrops:subbysVisualWork.overflowDrops,staleDrops:subbysVisualWork.staleDrops,
+                resetDrops:subbysVisualWork.resetDrops,hiddenDeferrals:subbysVisualWork.hiddenDeferrals,
+                meanWaitMs:+(subbysVisualWork.totalWaitMs/Math.max(1,subbysVisualWork.processed)).toFixed(2),
+                maxWaitMs:+subbysVisualWork.maxWaitMs.toFixed(2),
                 frames:subbysVisualWork.frames,maxFrameMs:+subbysVisualWork.maxFrameMs.toFixed(2),
                 errors:subbysVisualWork.errors},
             publicDecorateCalls:chatStylePerfMetrics.publicDecorateCalls,
@@ -17961,13 +18457,6 @@ function SubbysPlushiesPageMain() {
             subbysChatPerfState.samples=Object.create(null);subbysChatPerfState.warnings.length=0;
             subbysChatPerfState.lastWarning=Object.create(null);return true;}
     })});
-    let essentialsBudgetTimer=null;
-    let essentialsAutoOwnsLow=false;
-    let essentialsBudgetSlow=0;
-    let essentialsBudgetFast=0;
-    let essentialsBudgetLastFps=0;
-    let essentialsBudgetTransitionAt=0;
-    const essentialsBudgetRecent=[];
     function essentialsConfig() {
         if(essentialsState)return essentialsState;
         const saved=readLocalJSON(ESSENTIALS_QOL_KEY,{});
@@ -18033,21 +18522,35 @@ function SubbysPlushiesPageMain() {
     // v3.9.34: coalesce rapid edits; update native-color history in short
     // frame slices so toggling palettes cannot block the chat input for long.
     const essentialsColorPending=new Set();
-    let essentialsColorFrame=0, essentialsColorWorking=false;
+    let essentialsColorFrame=0, essentialsColorWorking=false, essentialsColorRefreshToken=0;
+    function essentialsColorResetRoomWork(){
+        ++essentialsColorRefreshToken;
+        subbysFrameCancel('chat','local-color');
+        essentialsColorPending.clear();
+        essentialsColorFrame=0;essentialsColorWorking=false;
+    }
     function essentialsColorNextFrame(callback) {
-        if(!document.hidden && typeof window.requestAnimationFrame==='function')
-            window.requestAnimationFrame(callback);
-        else window.setTimeout(callback,20);
+        const generation=essentialsColorRefreshToken;
+        subbysFrameRequest('chat','local-color',()=>{
+            try{callback();}catch(e){
+                if(generation===essentialsColorRefreshToken){
+                    essentialsColorFrame=0;essentialsColorWorking=false;
+                }
+                throw e;
+            }
+        },'background');
     }
     function essentialsColorScheduleRefresh(){
         if(document.hidden || essentialsColorFrame || essentialsColorWorking || !essentialsColorPending.size)return;
         essentialsColorFrame=1;
+        const token=essentialsColorRefreshToken;
         essentialsColorNextFrame(()=>{
+            if(token!==essentialsColorRefreshToken)return;
             essentialsColorFrame=0;
             if(document.hidden||essentialsColorWorking)return;
-            const members=new Set(essentialsColorPending);essentialsColorPending.clear();
             const root=document.getElementById('TextAreaChatLog');
-            if(!root){essentialsColorScheduleRefresh();return;}
+            if(window.CurrentScreen!=='ChatRoom'||!root?.isConnected)return;
+            const members=new Set(essentialsColorPending);essentialsColorPending.clear();
             const all=members.has(0);
             const selector=all?'.ChatMessageChat[data-sender],.ChatMessageChat[data-subbys-verified-chat-sender]':
                 [...members].flatMap(n=>[
@@ -18057,12 +18560,16 @@ function SubbysPlushiesPageMain() {
             let index=0,checked=0;
             essentialsColorWorking=true;
             const flush=()=>{
+                if(token!==essentialsColorRefreshToken)return;
+                if(!root.isConnected||document.getElementById('TextAreaChatLog')!==root||
+                    window.CurrentScreen!=='ChatRoom'){
+                    essentialsColorWorking=false;essentialsColorScheduleRefresh();return;
+                }
                 if(document.hidden){
                     essentialsColorWorking=false;essentialsColorPending.add(0);return;
                 }
-                if(!root.isConnected){essentialsColorWorking=false;essentialsColorScheduleRefresh();return;}
                 const started=performance.now();let batch=0;
-                while(index<rows.length && batch<16 && performance.now()-started<4){
+                while(index<rows.length && batch<16 && subbysFrameHasTime(started,4)){
                     const row=rows[index++];
                     const sender=Number(row.getAttribute('data-sender')||row.dataset.subbysVerifiedChatSender);
                     if(Number.isSafeInteger(sender)&&sender>0){essentialsColorChatRow(row,sender);checked++;}
@@ -18096,16 +18603,19 @@ function SubbysPlushiesPageMain() {
         if(config.safeMode===enabled)return;
         const feature=getFeatureSettings();
         if(enabled){
-            config.safeBackup={flags:Object.fromEntries(ESSENTIALS_SAFE_FLAGS.map(k=>[k,feature[k]])),performanceMode:feature.performanceMode};
-            config.safeMode=true;config.autoLow=false;essentialsAutoOwnsLow=false;essentialsSave();
+            config.safeBackup={flags:Object.fromEntries(ESSENTIALS_SAFE_FLAGS.map(k=>[k,feature[k]])),
+                performanceMode:feature.performanceMode};
+            config.safeMode=true;essentialsSave();
+            subbysPolicyStopBudget();subbysPolicyResetEvidence();
             for(const flag of ESSENTIALS_SAFE_FLAGS)setFeatureSetting(flag,false);
-            setPerformanceMode('low');
-            essentialsAutoOwnsLow=false;
+            subbysApplyPerformanceMode('low','safe-mode');
         } else {
             const backup=config.safeBackup;
             config.safeMode=false;config.safeBackup=null;essentialsSave();
-            if(backup?.flags)for(const flag of ESSENTIALS_SAFE_FLAGS)if(typeof backup.flags[flag]==='boolean')setFeatureSetting(flag,backup.flags[flag]);
-            if(backup?.performanceMode)setPerformanceMode(backup.performanceMode);
+            if(backup?.flags)for(const flag of ESSENTIALS_SAFE_FLAGS)
+                if(typeof backup.flags[flag]==='boolean')setFeatureSetting(flag,backup.flags[flag]);
+            subbysApplyPerformanceMode(['normal','low'].includes(backup?.performanceMode)?backup.performanceMode:feature.performanceMode,'safe-exit');
+            subbysPolicyResetEvidence();
         }
         essentialsRefreshChatColors();
         chatPublicWhisperLookSync();
@@ -18121,80 +18631,102 @@ function SubbysPlushiesPageMain() {
         });
         renderExtensionsPanel();
     }
-    function essentialsSetBudget(value) {
-        const state=essentialsConfig();
-        const owned=(essentialsAutoOwnsLow||state.autoLow)&&!state.manualModeLock;
-        state.budget=value==='automatic'?'automatic':'off';
-        state.manualModeLock=false;
-        essentialsBudgetSlow=essentialsBudgetFast=0;
-        essentialsBudgetRecent.length=0;
-        if(state.budget==='off'){
-            state.autoLow=false;essentialsAutoOwnsLow=false;
-            essentialsSave();
-            if(owned&&getFeatureSettings().performanceMode==='low')setPerformanceMode('normal','budget-release');
-        }else essentialsSave();
+    // One cancellable automatic sampler, only while a connected room is visible.
+    // Explicit diagnostic samples remain separate and user-triggered.
+    function subbysPolicyCancelSample(){
+        const signal=subbysPolicyState.fps;
+        subbysLifecycle.cancel('policy','fps-frame');
+        subbysLifecycle.cancel('policy','fps-timeout');
+        if(signal.sampling){signal.sampling=false;signal.cancelled++;}
+    }
+    function subbysPolicyStopBudget(){
+        subbysPolicyCancelSample();
+        subbysLifecycle.cancel('policy','fps-interval');
+        subbysPolicyResetEvidence(true,false);
+    }
+    function subbysPolicyStartSample(){
+        const signal=subbysPolicyState.fps;
+        if(!subbysPolicyFpsEligible()||signal.sampling)return false;
+        signal.sampling=true;
+        let first=null,last=null,frames=0,worst=0;
+        function finish(fps){
+            if(!signal.sampling)return;
+            signal.sampling=false;subbysLifecycle.cancel('policy','fps-timeout');
+            subbysLifecycle.cancel('policy','fps-frame');
+            if(fps===null){signal.rejected++;return;}
+            subbysPolicyFpsSample(fps);
+        }
+        function tick(time){
+            if(!subbysPolicyFpsEligible()){subbysPolicyCancelSample();return;}
+            if(first===null)first=time;
+            if(last!==null)worst=Math.max(worst,time-last);
+            last=time;frames++;
+            const duration=time-first;
+            if(duration<1500){subbysLifecycle.frame('policy','fps-frame',tick);return;}
+            // Discard paused/long-burst measurements while retaining genuinely
+            // slow visible samples (old minimum of eight frames lost these).
+            finish(frames>=3&&duration<=3000&&worst<=1000?
+                1000*(frames-1)/Math.max(1,duration):null);
+        }
+        subbysLifecycle.timeout('policy','fps-timeout',()=>finish(null),4500);
+        subbysLifecycle.frame('policy','fps-frame',tick);
+        return true;
+    }
+    function essentialsSetBudget(value){
+        const cfg=essentialsConfig(),signal=subbysPolicyState.fps;
+        if(cfg.safeMode)return;
+        const enable=value==='automatic';
+        const owned=(signal.owned||cfg.autoLow)&&!cfg.manualModeLock&&isLowCpuMode();
+        subbysPolicyStopBudget();
+        cfg.budget=enable?'automatic':'off';
+        if(enable){
+            // Explicitly choosing Automatic grants the controller CPU-mode
+            // ownership, including an already-low mode. It may later recover.
+            cfg.manualModeLock=false;signal.owned=isLowCpuMode();cfg.autoLow=signal.owned;
+        }else{
+            // Turning automatic OFF must not unlock a manual CPU selection.
+            signal.owned=false;cfg.autoLow=false;
+        }
+        essentialsSave();
+        if(!enable&&owned)subbysApplyPerformanceMode('normal','budget-release');
+        subbysPolicyResetEvidence();subbysPolicyReconcile(enable?'fps-auto-enabled':'fps-auto-disabled');
         essentialsStartBudget();
         if(extensionsPanelElement?.isConnected)renderExtensionsPanel();
     }
-    let essentialsBudgetVisibilityListener=false;
-    function essentialsStartBudget() {
-        if(!essentialsBudgetVisibilityListener){
-            essentialsBudgetVisibilityListener=true;
-            document.addEventListener('visibilitychange',essentialsStartBudget,{passive:true});
+    function essentialsStartBudget(){
+        const state=subbysPolicyState,cfg=essentialsConfig(),signal=state.fps;
+        if(!state.uiWatch){
+            // Existing UI bus handles screen and recovery transitions; no
+            // separate screen polling. Visibility cancellation is immediate.
+            subbysLifecycle.listen('engine','policy-visibility',document,'visibilitychange',()=>{
+                if(document.hidden)subbysPolicyResetEvidence();
+                essentialsStartBudget();
+            },{passive:true});
+            state.uiWatch=perfUIBus.watch(()=>essentialsStartBudget(),'performance-policy');
+            subbysPolicyReconcile('startup');
         }
-        const config=essentialsConfig();
-        if(config.budget!=='automatic'||config.manualModeLock||config.safeMode||document.hidden){
-            if(essentialsBudgetTimer!==null){window.clearInterval(essentialsBudgetTimer);essentialsBudgetTimer=null;}
-            return;
+        // Normalize ownership once from saved data, not from a stale FPS callback.
+        signal.owned=cfg.budget==='automatic'&&!cfg.manualModeLock&&cfg.autoLow&&
+            (isLowCpuMode()||cfg.safeMode);
+        if(!subbysPolicyFpsEligible()){
+            subbysPolicyStopBudget();return;
         }
-        if(essentialsBudgetTimer!==null)return;
-        essentialsAutoOwnsLow=config.autoLow&&getFeatureSettings().performanceMode==='low';
-        const sample=()=>{
-            const cfg=essentialsConfig();
-            if(cfg.budget!=='automatic'||cfg.manualModeLock||cfg.safeMode||document.hidden||
-                typeof window.requestAnimationFrame!=='function')return;
-            let frames=0,first=0;
-            const frame=(time)=>{
-                if(document.hidden||essentialsConfig().budget!=='automatic'||essentialsConfig().manualModeLock)return;
-                if(!first)first=time;
-                frames++;
-                const duration=time-first;
-                if(duration<1500){window.requestAnimationFrame(frame);return;}
-                if(frames<8)return; // Avoid treating a paused/inactive tab as a game FPS sample.
-                const fps=Math.min(120,Math.round(1000*(frames-1)/Math.max(1,duration)));
-                essentialsBudgetLastFps=fps;
-                essentialsBudgetRecent.push(fps);
-                if(essentialsBudgetRecent.length>3)essentialsBudgetRecent.shift();
-                if(essentialsBudgetRecent.length<3)return;
-                const sorted=[...essentialsBudgetRecent].sort((a,b)=>a-b);
-                const median=sorted[1],now=Date.now();
-                if(median<24){essentialsBudgetSlow++;essentialsBudgetFast=0;}
-                else if(median>50){essentialsBudgetFast++;essentialsBudgetSlow=0;}
-                else{essentialsBudgetSlow=essentialsBudgetFast=0;}
-                if(essentialsBudgetSlow>=4&&!essentialsAutoOwnsLow&&
-                    getFeatureSettings().performanceMode==='normal'&&now-essentialsBudgetTransitionAt>90000){
-                    essentialsAutoOwnsLow=true;cfg.autoLow=true;
-                    essentialsBudgetTransitionAt=now;essentialsBudgetSlow=0;
-                    essentialsSave();setPerformanceMode('low','budget-auto');
-                }else if(essentialsBudgetFast>=8&&essentialsAutoOwnsLow&&
-                    now-essentialsBudgetTransitionAt>120000){
-                    essentialsAutoOwnsLow=false;cfg.autoLow=false;
-                    essentialsBudgetTransitionAt=now;essentialsBudgetFast=0;
-                    essentialsSave();setPerformanceMode('normal','budget-release');
-                }
-            };
-            window.requestAnimationFrame(frame);
-        };
-        essentialsBudgetTimer=window.setInterval(sample,12000);
+        if(!subbysLifecycle.has('policy','fps-interval'))
+            subbysLifecycle.interval('policy','fps-interval',subbysPolicyStartSample,12000);
     }
-    // Read-only diagnostics; never modifies BC frame rate or drawing.
+    function subbysPolicyRoomReset(){
+        subbysPolicyCancelSample();subbysPolicyResetEvidence();
+        subbysLifecycle.clear('room-sync');
+    }
     window.SubbysPerformanceControl=Object.freeze({
         status:()=>({version:VERSION,cpuMode:getFeatureSettings().performanceMode,
             budget:essentialsConfig().budget,manualModeLock:essentialsConfig().manualModeLock,
-            autoOwnsLow:essentialsAutoOwnsLow,profiles:subbysAdaptiveStatus(),
-            lastSampleFps:essentialsBudgetLastFps,recentFps:essentialsBudgetRecent.slice(),
-            sampleTimerActive:essentialsBudgetTimer!==null,
-            draw:window.SubbysMaxPerformanceDiag?.status?.().draw||null}),
+            autoOwnsLow:subbysPolicyState.fps.owned,profiles:subbysAdaptiveStatus(),
+            lastSampleFps:subbysPolicyState.fps.last,recentFps:subbysPolicyState.fps.recent.slice(),
+            sampleTimerActive:subbysLifecycle.has('policy','fps-interval'),
+            draw:window.SubbysMaxPerformanceDiag?.status?.().draw||null,policy:subbysPolicyStatus(),
+            frameCoordinator:subbysFrameCoordinator.status(),lifecycle:subbysLifecycle.status(),
+            sharedFrameBudget:perfEnabled('frameBudget')}),
         setManualMode:mode=>setPerformanceMode(mode),
         enableAutomatic:()=>essentialsSetBudget('automatic'),
         disableAutomatic:()=>essentialsSetBudget('off')
@@ -22043,6 +22575,9 @@ function SubbysPlushiesPageMain() {
     let quickReactionCloseTimer = null;
     let quickReactionLastSendAt = 0;
     let quickReactionNextId = 0;
+    let quickReactionRoomGeneration=0;
+    const quickReactionAttachTimers=new Set();
+    let quickReactionAttachSequence=0;
     function quickReactionDigest(data) {
         const input = `${data.Type}\u0000${data.Sender}\u0000${data.Content}`;
         let hash = 2166136261;
@@ -22485,15 +23020,20 @@ function SubbysPlushiesPageMain() {
         // histories made the cost grow linearly with time spent in the room.
         const root = getOfferChatRoot();
         const previousTail = root?.lastElementChild || null;
+        const generation=quickReactionRoomGeneration;
         quickReactionPerfMetrics.tracked++;
         quickReactionRendering = context;
         let result;
         try { result = next(); }
         finally { quickReactionRendering = prior; }
         const attach = () => {
-            if (context.row?.isConnected && quickReactionAttachRow(context.row, context)) return true;
+            if(generation!==quickReactionRoomGeneration||window.CurrentScreen!=='ChatRoom'||
+                context.room!==quickReactionRoomKey()||window.ServerIsConnected===false||
+                !getFeatureSettings().quickReactions)return false;
             const currentRoot = getOfferChatRoot();
-            if (!currentRoot) return false;
+            if (!currentRoot?.isConnected||(root&&root!==currentRoot)) return false;
+            if (context.row?.isConnected&&currentRoot.contains(context.row)&&
+                quickReactionAttachRow(context.row, context)) return true;
             // Examine only freshly appended tail siblings. Never scan old room
             // history, and never assign a sender to an old message by mistake.
             let node = currentRoot.lastElementChild;
@@ -22510,7 +23050,11 @@ function SubbysPlushiesPageMain() {
             }
             return false;
         };
-        if (!attach()) window.setTimeout(attach, 80);
+        if (!attach()&&generation===quickReactionRoomGeneration) {
+            const timer=++quickReactionAttachSequence;
+            quickReactionAttachTimers.add(timer);
+            subbysLifecycle.timeout('reaction-retry',timer,()=>{quickReactionAttachTimers.delete(timer);attach();},80);
+        }
         return result;
     }
     function quickReactionUpdateVisibility() {
@@ -22519,10 +23063,14 @@ function SubbysPlushiesPageMain() {
         if (!getFeatureSettings().quickReactions) quickReactionPending.length = 0;
     }
     function quickReactionReset() {
+        ++quickReactionRoomGeneration;
+        subbysLifecycle.clear('reaction-retry');
+        quickReactionAttachTimers.clear();
         quickReactionClosePicker();
         for (const record of quickReactionRecords) {
             record.active = false;
             record.bar?.remove();
+            if(record.row)quickReactionByRow.delete(record.row);
             if (record.row?.style) record.row.style.position = record.priorPosition;
             if (record.row) record.row.tabIndex = record.priorTabIndex;
         }
@@ -23236,7 +23784,8 @@ function SubbysPlushiesPageMain() {
     // hook runs core styling while its trusted Sender context is still active;
     // optional highlights and inline images are scheduled under the frame cap.
     const subbysChatProcessedRows=new WeakMap();
-    const subbysChatDispatchStats={rows:0,duplicates:0,optional:0,fallback:0};
+    const subbysChatDispatchStats={rows:0,duplicates:0,optional:0,fallback:0,
+        fallbackBatches:0,fallbackScrollBatches:0};
     function subbysChatDispatch(row,context=null,fromFallback=false){
         if(!(row instanceof Element)||!row.matches('.ChatMessage')||!row.isConnected)return false;
         const log=document.getElementById('TextAreaChatLog');
@@ -23253,9 +23802,10 @@ function SubbysPlushiesPageMain() {
         if(whisperRow)chatWhisperDecorate(row,context?.whisper||null);
         // Heavy text walkers and images are cosmetic; leave reply/scroll/input
         // responsive even if a chat burst appends hundreds of messages.
+        const queuedAt=performance.now();
         subbysVisualEnqueue(row,()=>{
             if(window.CurrentScreen!=='ChatRoom')return;
-            if(publicRow)textFxDecorateNode(row,true);
+            if(publicRow)textFxDecorateNode(row,performance.now()-queuedAt<=1500);
             if(getFeatureSettings().highlightMyName)highlightMyNameInAppendedChat(row);
             let handled=false;
             if(publicRow){
@@ -23275,36 +23825,49 @@ function SubbysPlushiesPageMain() {
             subbysChatDispatch(row,context,fromFallback);
     }
     function ensureOfferChatObserver(reason = "monitor") {
-        // During a relog BC can replace the chat log while the old log is still
-        // attached. Never treat a live observer on the wrong root as healthy.
+        // Native appends keep their trusted sender context. Only legacy builds
+        // without that hook need a subtree observer; all extras share this one.
+        if(installedHooks.has("ChatRoomAppendChat")||window.CurrentScreen!=='ChatRoom'||
+            window.ServerIsConnected===false){
+            if(offerChatObserver)stopOfferChatObserver();
+            return false;
+        }
         const root = getOfferChatRoot();
-        if (!root) {
+        if (!root?.isConnected || typeof MutationObserver!=='function') {
             if (offerChatObserver) stopOfferChatObserver();
             return false;
         }
-        if (offerChatObserver && offerChatObservedRoot === root && root.isConnected) return true;
-        try { offerChatObserver?.disconnect?.(); } catch (_) {}
+        if (offerChatObserver && offerChatObservedRoot === root) return true;
+        subbysLifecycle.cancel('chat-observers','legacy-append');
         const observer = new MutationObserver(mutations => {
+            if(offerChatObserver!==observer||getOfferChatRoot()!==root||!root.isConnected||
+                window.CurrentScreen!=='ChatRoom'||window.ServerIsConnected===false||
+                installedHooks.has("ChatRoomAppendChat"))return;
+            subbysChatDispatchStats.fallbackBatches++;
+            let appended=false;
             for (const mutation of mutations) {
-                if (mutation.type === "childList") {
-                    for (const node of mutation.addedNodes) {
-                        if(!(node instanceof Element))continue;
-                        // Styling and whisper-name wrappers insert descendants
-                        // inside an existing message. Those are NOT new messages.
-                        // Processing them again causes redundant observer work.
-                        if(node.closest('.ChatMessage')&&!node.matches('.ChatMessage'))continue;
-                        const rows=node.matches('.ChatMessage')?[node]:
-                            Array.from(node.querySelectorAll('.ChatMessage')).slice(-30);
-                        for(const row of rows){
-                            subbysChatDispatch(row,null,true);
-                        }
-                        chatScrollAttach();
-                        chatScrollQueue('fallback-append');
+                if (mutation.type !== "childList") continue;
+                for (const node of mutation.addedNodes) {
+                    if(!(node instanceof Element)||!node.isConnected||!root.contains(node))continue;
+                    if(node.closest('.ChatMessage')&&!node.matches('.ChatMessage'))continue;
+                    // Match the native dispatcher limit; avoid redundant
+                    // scrolling and DOM scans for decorations within old rows.
+                    if(node.matches('.ChatMessage')){
+                        appended=subbysChatDispatch(node,null,true)||appended;
+                    }else{
+                        const rows=node.querySelectorAll('.ChatMessage');
+                        for(let i=Math.max(0,rows.length-50);i<rows.length;i++)
+                            appended=subbysChatDispatch(rows[i],null,true)||appended;
                     }
                 }
             }
+            if(appended){
+                subbysChatDispatchStats.fallbackScrollBatches++;
+                chatScrollAttach();chatScrollObserveLastRow();chatScrollQueue('fallback-append');
+            }
         });
         observer.observe(root, { childList: true, subtree: true });
+        subbysLifecycle.adopt('chat-observers','legacy-append','observer',()=>observer.disconnect());
         offerChatObserver = observer;
         offerChatObservedRoot = root;
         offerChatObserverAttachCount++;
@@ -23312,7 +23875,7 @@ function SubbysPlushiesPageMain() {
         return true;
     }
     function stopOfferChatObserver() {
-        try { offerChatObserver?.disconnect?.(); } catch (_) {}
+        subbysLifecycle.cancel('chat-observers','legacy-append');
         offerChatObserver = null;
         offerChatObservedRoot = null;
         if (offerChatObserverMonitor != null) window.clearTimeout(offerChatObserverMonitor);
@@ -23321,8 +23884,11 @@ function SubbysPlushiesPageMain() {
     function startOfferChatObserverMonitor() {
         if (installedHooks.has("ChatRoomAppendChat")) {
             stopOfferChatObserver();
+            offerChatObserverUiUnwatch?.();offerChatObserverUiUnwatch=null;
             return true;
         }
+        if(!offerChatObserverUiUnwatch)
+            offerChatObserverUiUnwatch=perfUIBus.watch(()=>ensureOfferChatObserver("UI lifecycle"),"legacy-chat-append");
         return ensureOfferChatObserver("fallback");
     }
     function closeOfferPrompt() {
@@ -24576,17 +25142,37 @@ function SubbysPlushiesPageMain() {
     // intercepting BC/other addons' character rendering or multiplayer sync.
     const perfCosmeticRedraws = new Map();
     let perfCosmeticRedrawFrame = 0;
+    function discardRemoteCosmeticRedraws(){
+        for(const C of perfCosmeticRedraws.keys()){
+            if(C!==window.Player)perfCosmeticRedraws.delete(C);
+        }
+        if(!perfCosmeticRedraws.size&&perfCosmeticRedrawFrame){
+            subbysFrameCancel('redraw','cosmetic');perfCosmeticRedrawFrame=0;
+        }
+    }
+    function perfFlushCosmeticRedraws(){
+        perfCosmeticRedrawFrame=0;
+        const start=performance.now();let visited=0;
+        perfCount('cosmeticRedrawBatches');
+        while(perfCosmeticRedraws.size&&visited<4&&subbysFrameHasTime(start,4)){
+            const C=perfCosmeticRedraws.keys().next().value,reason=perfCosmeticRedraws.get(C);
+            perfCosmeticRedraws.delete(C);visited++;
+            // Art preparation queues only local/room characters. Do not redraw
+            // a departed remote character once its previous room is gone.
+            if(C!==window.Player&&(window.CurrentScreen!=='ChatRoom'||window.ServerIsConnected===false||
+                !Array.isArray(window.ChatRoomCharacter)||!window.ChatRoomCharacter.includes(C)))continue;
+            rebuildCharacterCanvas(C,reason);
+        }
+        if(perfCosmeticRedraws.size)
+            perfCosmeticRedrawFrame=subbysFrameRequest('redraw','cosmetic',perfFlushCosmeticRedraws,'interactive');
+    }
     function perfScheduleCosmeticRedraw(C, reason) {
         if (!C) return false;
         if (!perfEnabled('redrawBatch') || typeof window.requestAnimationFrame !== 'function')
             return rebuildCharacterCanvas(C,reason);
         perfCosmeticRedraws.set(C,reason);
-        if (!perfCosmeticRedrawFrame) perfCosmeticRedrawFrame=window.requestAnimationFrame(() => {
-            perfCosmeticRedrawFrame=0;
-            const pending=[...perfCosmeticRedraws.entries()];perfCosmeticRedraws.clear();
-            perfCount('cosmeticRedrawBatches');
-            for(const [character,why] of pending) rebuildCharacterCanvas(character,why);
-        });
+        if (!perfCosmeticRedrawFrame)
+            perfCosmeticRedrawFrame=subbysFrameRequest('redraw','cosmetic',perfFlushCosmeticRedraws,'interactive');
         return true;
     }
     function rebuildCharacterCanvas(C, reason = "plush repair") {
@@ -24715,6 +25301,7 @@ function SubbysPlushiesPageMain() {
     // Browser-local, event-driven lifecycle recovery. This never reconnects the
     // socket, changes BC network packets, changes equipment, or redraws the room.
     // A server connection loss is not a normal ChatRoomSync or user room exit.
+    let roomSyncVisualGeneration=0;
     const reconnectPerfState = {
         installed: false, hooks: Object.create(null), phase: 'idle', epoch: 0,
         lastKnownConnected: window.ServerIsConnected === true,
@@ -24730,11 +25317,12 @@ function SubbysPlushiesPageMain() {
     };
     function reconnectPerfSnapshot() {
         return {
-            chatRowsPending: subbysVisualWork.queue.length,
+            chatRowsPending: subbysVisualPendingCount(),
             remoteEmotes: remotePlushEmotes.size,
             rememberedCharacters: plushStateByCharacter.size,
             presenceMembers: addonPresenceMembers.size,
             pendingBadgeDraws: nativePresencePendingOverlayWork.size,
+            pendingReactionRetries:quickReactionAttachTimers.size,
             pendingCharacterDraws: perfCosmeticRedraws.size,
             chatObserverAttached: !!offerChatObserver && !!offerChatObservedRoot?.isConnected,
             chatObserverAttachCount: offerChatObserverAttachCount,
@@ -24783,7 +25371,7 @@ function SubbysPlushiesPageMain() {
             clearRemotePlushEmotes();
             gameSpeedClearRemotePositions();
             hideNativePresenceDomBadges(true);
-            if (nativePresenceOverlayWorkRaf) window.cancelAnimationFrame?.(nativePresenceOverlayWorkRaf);
+            subbysFrameCancel('presence','overlay');
             nativePresenceOverlayWorkRaf = 0;
             nativePresencePendingOverlayWork.clear();
             lastNativePresenceOverlayContext = null;
@@ -24808,10 +25396,10 @@ function SubbysPlushiesPageMain() {
             activeCustomActionRender = null;
         });
         reconnectPerfSafe('avatar-queues', () => {
-            if (perfCosmeticRedrawFrame) window.cancelAnimationFrame?.(perfCosmeticRedrawFrame);
+            subbysFrameCancel('redraw','cosmetic');
             perfCosmeticRedrawFrame = 0;
             perfCosmeticRedraws.clear();
-            if (dirtyPlushRenderFrame) window.cancelAnimationFrame?.(dirtyPlushRenderFrame);
+            subbysFrameCancel('redraw','dirty-art');
             dirtyPlushRenderFrame = 0;
             dirtyPlushCharacters.clear();
             manualPlushMainBounds.clear();
@@ -24837,6 +25425,8 @@ function SubbysPlushiesPageMain() {
             if (state.cleanupTimer != null) window.clearTimeout(state.cleanupTimer);
             state.cleanupTimer = null;
         }
+        ++roomSyncVisualGeneration;
+        subbysPolicyRoomReset();subbysPolicyStopBudget();
         state.lastKnownConnected = false;
         state.disconnects++;
         state.disconnectedAt = Date.now();
@@ -25031,6 +25621,8 @@ function SubbysPlushiesPageMain() {
             // A native disconnect may transit via room teardown; preserve the
             // pending recovery until a real relog/room sync can complete.
             if (window.ServerIsConnected !== false) reconnectCancelPending('room-exit');
+            ++roomSyncVisualGeneration;
+            subbysPolicyRoomReset();subbysPolicyStopBudget();
             roomRosterSignature = null;
             achievementSession.protectCountInRoom = 0;
             achievementSession.roomKey = null;
@@ -25052,29 +25644,39 @@ function SubbysPlushiesPageMain() {
             hideNativePresenceDomBadges(true);
             clearPetSuitPlushOverlays();
             perfClearRoomCaches();
+            discardRemoteCosmeticRedraws();
             try {window.__BCOutfitTimeMachine?.releasePreviews?.();} catch (_) {}
             stopOfferChatObserver();
+            chatScrollDetach();
             pruneRememberedPlushStates(false);
             return result;
         })) hooked++;
         if (installHook("ChatRoomSync", 10000, (args, next) => {
+            const syncGeneration=++roomSyncVisualGeneration;
+            subbysPolicyRoomReset();
             const reconnectEpoch = reconnectSyncStarted();
+            const syncCurrent=()=>syncGeneration===roomSyncVisualGeneration&&window.ServerIsConnected!==false;
+            const afterRoomDelay=(key,fn,ms)=>subbysLifecycle.timeout('room-sync',key,()=>{
+                if(syncCurrent()&&window.CurrentScreen==='ChatRoom')fn();
+            },ms);
             quickReactionReset();
             chatSharedResetRoomStyles();
             roomMascotState = null;
             removeRoomMascotOverlay();
             const result = next(args);
             const afterSync = reason => {
+                if(!syncCurrent())return;
                 if (reconnectEpoch != null && reason !== 'ChatRoomSync failed')
                     reconnectSyncCompleted(reconnectEpoch, reason);
                 else if (reconnectEpoch != null) reconnectPerfState.phase = 'awaiting-room-sync';
                 scheduleRoomRosterEventCheck(reason, 0);
-                window.setTimeout(() => recoverRoomMascotState({ allowCache: true }), 0);
-                window.setTimeout(() => trackRoomAchievements(), 900);
-                window.setTimeout(() => sendAddonPresence(true), 450);
+                afterRoomDelay('mascot',() => recoverRoomMascotState({ allowCache: true }), 0);
+                afterRoomDelay('achievements',() => trackRoomAchievements(), 900);
+                afterRoomDelay('presence',() => sendAddonPresence(true), 450);
+                essentialsStartBudget();
                 if (idleAnimationTimer == null && getFeatureSettings().idleAnimations && !isLowCpuMode())
                     scheduleNextIdleAnimation(1200);
-                if (!installedHooks.has("ChatRoomAppendChat")) window.setTimeout(() => ensureOfferChatObserver("ChatRoomSync fallback"), 0);
+                if (!installedHooks.has("ChatRoomAppendChat")) afterRoomDelay('observer',() => ensureOfferChatObserver("ChatRoomSync fallback"), 0);
             };
             if (result && typeof result.then === "function") {
                 void result.then(
@@ -25082,13 +25684,15 @@ function SubbysPlushiesPageMain() {
                     () => afterSync("ChatRoomSync failed")
                 );
             } else {
-                window.setTimeout(() => {
+                subbysLifecycle.timeout('room-sync','sync-completion',() => {
+                    if(!syncCurrent())return;
                     if (reconnectEpoch != null) reconnectSyncCompleted(reconnectEpoch, 'ChatRoomSync sync');
                     scheduleRoomRosterEventCheck("ChatRoomSync", 0);
                     recoverRoomMascotState({ allowCache: true });
                     sendAddonPresence(true);
                     if (!installedHooks.has("ChatRoomAppendChat")) ensureOfferChatObserver("ChatRoomSync fallback");
-                        }, 450);
+                    essentialsStartBudget();
+                }, 450);
             }
             return result;
         })) hooked++;
@@ -25696,8 +26300,6 @@ function SubbysPlushiesPageMain() {
                 if (customActionChatRowExists(active.token)) return;
                 tagNativeCustomActionRow(node, active.token);
             }
-            const isWhisperAppend=node instanceof Element &&
-                (node.matches('.ChatMessageWhisper')||!!node.querySelector('.ChatMessageWhisper'));
             chatScrollBeforeAppend(node);
             const result = next(args);
             // Native chat logs can be replaced during room transitions.
@@ -25709,19 +26311,13 @@ function SubbysPlushiesPageMain() {
                     chatPublicWhisperLookSync(log);
             }
             quickReactionCaptureAppendedRow(node);
-            if(window.CurrentScreen==='ChatRoom'){
-                const log=document.getElementById('TextAreaChatLog');
-                if(log && log.classList.contains('SubbysPublicWhisperLook')!==
-                    (getFeatureSettings().chatStyleWhisperLikePublic && !essentialsConfig().safeMode))
-                    chatPublicWhisperLookSync(log);
+            if(window.CurrentScreen==='ChatRoom')
                 subbysChatDispatchNodes(node,{public:chatStyleNativeChatContext,whisper:chatWhisperNativeContext});
-            }
             chatScrollAfterAppend(node);
             return result;
         });
         chatStyleRefresh();
-        if (chatAppendHooked) stopOfferChatObserver();
-        else startOfferChatObserverMonitor();
+        startOfferChatObserverMonitor();
         const actionMessageHooked = installHook("ChatRoomMessage", 10000, (args, next) => {
             const data = args?.[0];
             chatSoundIncoming(data);
@@ -26602,17 +27198,21 @@ function SubbysPlushiesPageMain() {
     function flushDirtyPlushCharacters() {
         dirtyPlushRenderFrame = 0;
         if (!plushScreenVisible()) return;
-        for (const C of dirtyPlushCharacters) {
+        const start=performance.now();let visited=0;
+        while(dirtyPlushCharacters.size&&visited<16&&subbysFrameHasTime(start,4)){
+            const C=dirtyPlushCharacters.values().next().value;
+            dirtyPlushCharacters.delete(C);visited++;
             try { perfScheduleCosmeticRedraw(C, "plush artwork became ready"); }
             catch (e) { warn("Deferred plush canvas update failed:", e); }
         }
-        dirtyPlushCharacters.clear();
+        if(dirtyPlushCharacters.size)
+            dirtyPlushRenderFrame=subbysFrameRequest('redraw','dirty-art',flushDirtyPlushCharacters,'background');
         scheduleLocalOverlayReposition();
     }
     function scheduleDirtyPlushRender(C) {
         if (C) dirtyPlushCharacters.add(C);
-        if (dirtyPlushRenderFrame || !plushScreenVisible()) return;
-        dirtyPlushRenderFrame = window.requestAnimationFrame(flushDirtyPlushCharacters);
+        if (!dirtyPlushCharacters.size || dirtyPlushRenderFrame || !plushScreenVisible()) return;
+        dirtyPlushRenderFrame = subbysFrameRequest('redraw','dirty-art',flushDirtyPlushCharacters,'background');
     }
     function refreshLazyImageMappings(source) {
         // Reuse mapping object so existing image lookups never need a wholesale
@@ -27567,12 +28167,24 @@ function SubbysPlushiesPageMain() {
         }
         return -1;
     }
+    function untrackLazyNativeImageElement(image) {
+        const source = lazyNativeImageSourceByElement.get(image);
+        if (source === undefined) return;
+        lazyNativeImageSourceByElement.delete(image);
+        const images = lazyNativeImageElementsBySource.get(source);
+        if (images) {
+            images.delete(image);
+            if (!images.size) lazyNativeImageElementsBySource.delete(source);
+        }
+    }
     function trackLazyNativeImageElement(image, requestedSource) {
         if (!image || typeof requestedSource !== "string") return -1;
+        untrackLazyNativeImageElement(image);
         const option = plushOptionFromNativeImagePath(requestedSource);
         if (!validPlushOption(option)) return -1;
         const source = PLUSH_IMAGES[option];
         if (!source || source === PLUSH_IMAGES[0]) return option;
+        if (renderImages[option] && renderImages[option] !== renderFallbackImage) return option;
         lazyNativeImageSourceByElement.set(image, source);
         let images = lazyNativeImageElementsBySource.get(source);
         if (!images) {
@@ -27679,11 +28291,17 @@ function SubbysPlushiesPageMain() {
         ) {
             const originalSet = srcDescriptor.set;
             const wrappedSet = function (value) {
-                if (typeof value !== "string") return originalSet.call(this, value);
+                if (typeof value !== "string") {
+                    untrackLazyNativeImageElement(this);
+                    return originalSet.call(this, value);
+                }
                 const wardrobeSprite = wardrobeSpriteForPath(value);
-                if (wardrobeSprite) return originalSet.call(this, wardrobeSprite);
+                if (wardrobeSprite) {
+                    untrackLazyNativeImageElement(this);
+                    return originalSet.call(this, wardrobeSprite);
+                }
                 if (!value.includes("SubbysPlushies") && !value.includes("subbysplushies")) {
-                    try { lazyNativeImageSourceByElement.delete(this); } catch (_) {}
+                    untrackLazyNativeImageElement(this);
                     return originalSet.call(this, value);
                 }
                 const lazyOption = trackLazyNativeImageElement(this, value);
@@ -27715,7 +28333,10 @@ function SubbysPlushiesPageMain() {
             const wrappedSetAttribute = function (name, value) {
                 if ((name === "src" || name === "SRC") && typeof value === "string") {
                     const wardrobeSprite = wardrobeSpriteForPath(value);
-                    if (wardrobeSprite) return originalSetAttribute.call(this, name, wardrobeSprite);
+                    if (wardrobeSprite) {
+                        untrackLazyNativeImageElement(this);
+                        return originalSetAttribute.call(this, name, wardrobeSprite);
+                    }
                 }
                 if ((name === "src" || name === "SRC") && typeof value === "string" &&
                     (value.includes("SubbysPlushies") || value.includes("subbysplushies"))) {
@@ -27726,7 +28347,7 @@ function SubbysPlushiesPageMain() {
                         return originalSetAttribute.call(this, name, mapImageSource(value));
                 }
                 if (name === "src" || name === "SRC") {
-                    try { lazyNativeImageSourceByElement.delete(this); } catch (_) {}
+                    untrackLazyNativeImageElement(this);
                 }
                 return originalSetAttribute.call(this, name, value);
             };
@@ -27751,6 +28372,12 @@ function SubbysPlushiesPageMain() {
     // Other requests always go directly to the original browser fetch.
     const R133_NATIVE_PLUSH_FETCH_MARK = Symbol.for("SubbysPlushies.R133SyntheticAssetFetch");
     const r133NativePngBytes = new Map();
+    const r133NativePngCacheMaxBytes = 16 * 1024 * 1024;
+    const r133NativePngCacheStats = { bytes:0, hits:0, misses:0, evictions:0, oversized:0 };
+    function r133NativePngCacheStatus() {
+        return {...r133NativePngCacheStats, entries:r133NativePngBytes.size,
+            maxEntries:PLUSHES.length + 5, maxBytes:r133NativePngCacheMaxBytes};
+    }
     const r133NativeFetchStats = { requests: 0, replies: 0, fallbacks: 0, errors: 0, lastPath: null, lastError: null };
     let r133NativePlushFetchInstalled = false;
     function isR133PlushAssetRequest(input, init) {
@@ -27768,15 +28395,32 @@ function SubbysPlushiesPageMain() {
     }
     function preparedNativePlushPngBytes(encoded) {
         if (typeof encoded !== "string" || !encoded.startsWith("data:image/png;base64,")) return null;
-        let cached = r133NativePngBytes.get(encoded);
-        if (cached) return cached;
+        const cached = r133NativePngBytes.get(encoded);
+        if (cached) {
+            r133NativePngCacheStats.hits++;
+            r133NativePngBytes.delete(encoded);
+            r133NativePngBytes.set(encoded,cached);
+            return cached;
+        }
+        r133NativePngCacheStats.misses++;
         try {
             const binary = atob(encoded.slice("data:image/png;base64,".length));
             const bytes = new Uint8Array(binary.length);
             for (let i = 0; i < binary.length; ++i) bytes[i] = binary.charCodeAt(i);
             if (bytes.length < 8 || bytes[0] !== 137 || bytes[1] !== 80 || bytes[2] !== 78 || bytes[3] !== 71) return null;
-            if (r133NativePngBytes.size > PLUSHES.length + 5) r133NativePngBytes.clear();
+            if (bytes.byteLength > r133NativePngCacheMaxBytes) {
+                r133NativePngCacheStats.oversized++;
+                return bytes;
+            }
+            while (r133NativePngBytes.size >= PLUSHES.length + 5 ||
+                r133NativePngCacheStats.bytes + bytes.byteLength > r133NativePngCacheMaxBytes) {
+                const oldest = r133NativePngBytes.keys().next().value;
+                r133NativePngCacheStats.bytes -= r133NativePngBytes.get(oldest).byteLength;
+                r133NativePngBytes.delete(oldest);
+                r133NativePngCacheStats.evictions++;
+            }
             r133NativePngBytes.set(encoded, bytes);
+            r133NativePngCacheStats.bytes += bytes.byteLength;
             return bytes;
         } catch (_) { return null; }
     }
@@ -33214,7 +33858,7 @@ function SubbysPlushiesPageMain() {
   #TextAreaChatLog img.sxe-inline-emote{width:27px;height:27px;vertical-align:middle;object-fit:contain}
   #TextAreaChatLog .sxe-inline-glyph{font-size:23px;vertical-align:middle}
   `;
-  const state = {emotes:[], catalogSource:'builtin', modal:null, section:'colors', searchText:'', paletteIndex:0, itemGroup:'', swatchIndex:0, chatLog:null, logObserver:null, catalogError:'', message:'', chatButton:null, selectedGroups:new Set(), colorUndo:null};
+  const state = {emotes:[], catalogSource:'builtin', modal:null, section:'colors', searchText:'', paletteIndex:0, itemGroup:'', swatchIndex:0, chatLog:null, catalogError:'', message:'', chatButton:null, selectedGroups:new Set(), colorUndo:null};
   const $ = (tag, cls='', content) => { const el=document.createElement(tag); if(cls) el.className=cls; if(content!=null) el.textContent=String(content); return el; };
   const append = (parent,...children) => { parent.append(...children.filter(Boolean)); return parent; };
   const btn = (text,callback,cls='')=>{const el=$('button',cls,text);el.type='button';el.addEventListener('click',callback);return el;};
@@ -33545,23 +34189,23 @@ function SubbysPlushiesPageMain() {
     // Catch addon-supplied emoji created after BC appended the original row.
     quietPerfEnhanceChatNode(message);
   }
-  function enhanceChatMessages(root){if(!root)return;const msgs=root.matches?.('.ChatMessage')?[root]:[...root.querySelectorAll('.ChatMessage')];
-    for(const msg of msgs.slice(-150))subbysVisualEnqueue(msg,()=>decorateMessage(msg));
+  function enhanceChatMessages(root){
+    if(!root)return;
+    const msgs=root.matches?.('.ChatMessage')?[root]:root.querySelectorAll('.ChatMessage');
+    for(let i=Math.max(0,msgs.length-150);i<msgs.length;i++){
+      const msg=msgs[i];subbysVisualEnqueue(msg,()=>decorateMessage(msg),'backfill');
+    }
   }
   function installLogObserver(){
-    const log=document.getElementById('TextAreaChatLog');
+    const log=window.CurrentScreen==='ChatRoom'&&window.ServerIsConnected!==false?
+      document.getElementById('TextAreaChatLog'):null;
     if(log===state.chatLog)return;
-    state.logObserver?.disconnect();state.logObserver=null;state.chatLog=log;
-    if(!log)return;enhanceChatMessages(log);
-    if(installedHooks.has('ChatRoomAppendChat'))return;
-    // Legacy BC only: use a fallback observer if the native append hook fails.
-    const observer=new MutationObserver(records=>{
-      for(const rec of records)for(const node of rec.addedNodes){if(node.nodeType!==1)continue;
-        // A badge, gradient wrapper or whisper ornament is not a new chat row.
-        if(node.closest?.('.ChatMessage')&&!node.matches?.('.ChatMessage'))continue;
-        subbysChatDispatchNodes(node,null,true);
-      }
-    });observer.observe(log,{childList:true,subtree:true});state.logObserver=observer;
+    state.chatLog=log;
+    if(!log)return;
+    enhanceChatMessages(log);
+    essentialsColorScheduleRefresh();
+    // Append observation belongs to the core fallback; do not install a
+    // second subtree observer or disconnect the core when extras is closed.
   }
   function setupChatButton(){
     const canChat=getFeatureSettings().showEmoticonButton &&
@@ -33597,7 +34241,7 @@ function SubbysPlushiesPageMain() {
       if(node.matches?.('.ChatMessage'))decorateMessage(node);
       else if(node.querySelectorAll)enhanceChatMessages(node);},
     status:()=>({version:VERSION,baseAddon:VERSION,chatLog:!!state.chatLog,accountKey:activeStorageKey,storedPalettes:data.palettes.length,floatingEmoticonButton:getFeatureSettings().showEmoticonButton}),
-    destroy:()=>{stopUiWatch();state.logObserver?.disconnect();state.chatButton?.remove();clearModal();style.remove();delete window.SubbysEssentialsExtras;},
+    destroy:()=>{stopUiWatch();state.chatLog=null;state.chatButton?.remove();clearModal();style.remove();delete window.SubbysEssentialsExtras;},
     _test:{safeHex,cleanEmotes,harmony}
   });
   console.info(TAG, 'Color Studio and Chat Emoticons enabled.');
@@ -33934,7 +34578,8 @@ function SubbysPlushiesPageMain() {
         if(essentialsConfig().safeMode){
             const flags=getFeatureSettings();
             for(const flag of ESSENTIALS_SAFE_FLAGS)if(flags[flag])setFeatureSetting(flag,false);
-            if(flags.performanceMode!=='low')setPerformanceMode('low');
+            if(flags.performanceMode!=='low')subbysApplyPerformanceMode('low','safe-startup');
+            else subbysPolicyReconcile('safe-startup');
         }
         optionalStartupStep("mascot-ui-safety", installRoomMascotUiSafety);
         optionalStartupStep("R133-character-selection-timing", installR133CharacterSelectionTiming);
@@ -34018,7 +34663,7 @@ function SubbysPlushiesPageMain() {
 (() => {
     "use strict";
     const BOOT_TAG = "[Subby's Plushies bootstrap]";
-    const VERSION = "4.0.19";
+    const VERSION = "4.1.0";
     const RUNTIME_ATTR = "data-subbys-plushies-runtime";
     const VERSION_ATTR = "data-subbys-plushies-version";
     function pageGlobalsVisible() {

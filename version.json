@@ -1,13 +1,11 @@
 {
-  "version": "4.0.17",
-  "released": "2026-11-18",
+  "version": "4.1.0",
+  "released": "2026-12-17",
   "name": "Subby's Plushies & Essentials",
   "changes": [
-    "R134: create and repair each synthetic wardrobe asset layer with its own DefaultColor as required by the R134 asset color migration (#6820)",
-    "R134: keep Heartkeeper Lantern and floor Glow color slots/defaults stable across wardrobe and ItemColor interactions",
-    "R134: Harmonizer discovers per-layer default colors where native Asset.DefaultColor is no longer present, without inventing extra slots",
-    "Retain all R133 4.0.15 action-menu and 4.0.16 long-session character-click optimizations",
-    "Expose SubbysR134Diag() for quick R134 asset registration and performance inspection",
-    "R134 in-game multiplayer compatibility requires local testing; no server or permissions behavior changed"
+    "One performance arbiter coordinates optional FPS and addon-local workload pressure, manual modes and safe mode.",
+    "Shared cosmetic frame coordinator and scoped lifecycle ownership for migrated work.",
+    "Managed automatic sampling, chat/overlay/redraw tasks and room-scoped retry cleanup.",
+    "Compatible settings and diagnostic API, shared budget opt-out; live R134/R135 verification pending."
   ]
 }
