@@ -2,9 +2,9 @@
 // @name         Subby's Plushies & Essentials
 // @namespace    subbycat.subbysplushies
 // @author	     Marvelous
-// @version      4.1.0
-// @description  4.1.0 Performance Engine 2.0: coordinated budgets, policy and owned lifecycle
-// @released     2026-12-17
+// @version      4.1.1
+// @description  4.1.1 Performance hotfix: targeted hover, real frame pressure and Low CPU profile
+// @released     2026-12-19
 // @homepageURL   https://github.com/marvelous-bc/subby-plushies
 // @supportURL    https://github.com/marvelous-bc/subby-plushies/issues
 // @updateURL     https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies.user.js
@@ -34,7 +34,7 @@
 // ==/UserScript==
 function SubbysPlushiesPageMain() {
     "use strict";
-    const VERSION = "4.1.0";
+    const VERSION = "4.1.1";
     try {
         document.documentElement?.setAttribute("data-subbys-plushies-runtime", "main-world-active");
         document.documentElement?.setAttribute("data-subbys-plushies-version", VERSION);
@@ -482,7 +482,7 @@ function SubbysPlushiesPageMain() {
         if (!saved || typeof saved !== 'object' || Array.isArray(saved)) saved = {};
         const migrateChatPaint = saved.chatPaintDefaultMigration !== CHAT_PAINT_DEFAULT_MIGRATION;
         gameSpeedConfigCache = {
-            enabled: saved.enabled === true,
+            enabled: saved.enabled !== false,
             // Enable on initial installation AND once for existing OFF users.
             // The saved user toggle takes priority after this one-time migration.
             experimentalChatPaint: migrateChatPaint ? true : saved.experimentalChatPaint !== false,
@@ -501,13 +501,13 @@ function SubbysPlushiesPageMain() {
     function gameSpeedDrawSampleGap(now) {
         if (now >= gameSpeedDrawSampleGapUntil) {
             gameSpeedDrawSampleGapUntil = now + 250;
-            gameSpeedDrawSampleGapCached = gameSpeedEnabled() && isLowCpuMode() ? 160 : 100;
+            gameSpeedDrawSampleGapCached = isLowCpuMode() ? 160 : 100;
         }
         return gameSpeedDrawSampleGapCached;
     }
     function gameSpeedWriteStyle(element, property, value) {
         if (!element?.style) return false;
-        if (gameSpeedEnabled() && element.style[property] === value) {
+        if (element.style[property] === value) {
             gameSpeedMetrics.styleSkips++;
             return false;
         }
@@ -828,10 +828,10 @@ function SubbysPlushiesPageMain() {
             const previous = perfEngineState.uiLastScreen;
             perfEngineState.uiLastScreen = screen;
             if (screen !== previous) perfCount('screenTransitions');
-            // A hidden browser tab still wakes a recovery timer, but none of
-            // its visual UI needs a nine-second full subscriber refresh.
+            // A hidden browser tab can still receive same-screen UI events, but none of
+            // its visual UI needs a full subscriber refresh.
             // We perform the normal refresh on the visibility-change event.
-            if(document.hidden && screen===previous && reason==='recovery-check'){
+            if(document.hidden && screen===previous && !['visibility-change','manual'].includes(reason)){
                 perfCount('hiddenUiRecoverySkips');return;
             }
             for (const cb of Array.from(perfEngineState.callbacks)) {
@@ -863,7 +863,16 @@ function SubbysPlushiesPageMain() {
             }, {passive:true});
             if (document.body && typeof MutationObserver === 'function') {
                 // Direct body children only; never observe the whole game subtree.
-                perfEngineState.uiObserver = new MutationObserver(() => ping('body-root-change'));
+                perfEngineState.uiObserver = new MutationObserver(records => {
+                    const transient='.SubbysPlushiesPresenceBadge,.SubbysPlushiesSpeechBubble,.SubbysPlushiesMoodVisual,.SubbysPlushiesRemoteMoodVisual,.SubbysPlushiesRemoteSpeechBubble,#bc-addon-ready-toast-stack';
+                    for(const record of records){
+                        for(const nodes of [record.addedNodes,record.removedNodes]){
+                            for(const node of nodes){
+                                if(node.nodeType===1&&!node.matches(transient)){ping('body-root-change');return;}
+                            }
+                        }
+                    }
+                });
                 perfEngineState.uiObserver.observe(document.body,{childList:true});
             }
             // A single slow recovery check replaces multiple independent UI timers.
@@ -1744,7 +1753,7 @@ function SubbysPlushiesPageMain() {
   }
   try { installPawAestheticMoodboards(); } catch (e) { console.warn('[Aesthetic moodboards] Optional editor unavailable:',e); }
 
-    const BUILD_DATE = "2026-11-09";
+    const BUILD_DATE = "2026-12-19";
     const TAG = "[Subby's Plushies & Essentials]";
     const MOD_NAME = "SubbysPlushies";
     const DISPLAY_NAME = "Subby's Plushies";
@@ -4364,7 +4373,7 @@ function SubbysPlushiesPageMain() {
     // One event-driven dispatcher for Essentials' own optional frame tasks.
     // Fixed producer keys, two FIFO lanes, no external callback admission.
     // Continuations enqueued during a dispatch are eligible next frame only.
-    function createSubbysFrameCoordinator(life,clock,hidden,budget,reportError){
+    function createSubbysFrameCoordinator(life,clock,hidden,budget,reportError,reportFrame=()=>{}){
         const queues=[new Map(),new Map()]; // interactive, history
         const stats={frames:0,processed:0,merged:0,cancelled:0,errors:0,
             budgetYields:0,peakPending:0,maxFrameMs:0,overBudgetFrames:0};
@@ -4435,7 +4444,9 @@ function SubbysPlushiesPageMain() {
                 const elapsed=Math.max(0,clock()-started);
                 stats.frames++;stats.maxFrameMs=Math.max(stats.maxFrameMs,elapsed);
                 if(elapsed>frameBudget)stats.overBudgetFrames++;
-                deadline=Infinity;running=false;schedule();
+                deadline=Infinity;running=false;
+                try{if(visited)reportFrame(elapsed,frameBudget,count());}catch(e){try{reportError("frame-policy",e);}catch(_){}}
+                schedule();
             }
         }
         function visibility(){
@@ -4450,7 +4461,8 @@ function SubbysPlushiesPageMain() {
     }
     const subbysFrameCoordinator=createSubbysFrameCoordinator(subbysLifecycle,()=>performance.now(),
         ()=>document.hidden,()=>perfEnabled('frameBudget')?subbysPolicyFrameBudget():Infinity,
-        (name,e)=>console.warn('[Subby frame coordinator]',name,e));
+        (name,e)=>console.warn('[Subby frame coordinator]',name,e),
+        (elapsed,budget,pending)=>subbysAdaptiveSample(elapsed,budget,pending));
     function subbysFrameRequest(scope,key,fn,priority){
         return subbysFrameCoordinator.request(scope,key,fn,priority);
     }
@@ -4473,7 +4485,7 @@ function SubbysPlushiesPageMain() {
         const requested=SUBBYS_PROFILE_ORDER.includes(saved.profile)?saved.profile:'balanced';
         return {
             profile:{base:requested,active:requested,workload:requested,automatic:saved.automatic!==false,
-                slowCount:0,fastCount:0,lastSlow:0,lastSwitch:0,switches:0,measurements:0,lastMeasurementAt:null},
+                slowCount:0,fastCount:0,lastSlow:0,lastSwitch:0,switches:0,measurements:0,lastMeasurementAt:null,windowPressure:0,windowCost:0},
             fps:{recent:[],last:0,slow:0,fast:0,owned:false,samples:0,rejected:0,cancelled:0,sampling:false},
             lastAutoTransition:null,lastReason:'startup',transitions:0,uiWatch:null
         };
@@ -4503,14 +4515,13 @@ function SubbysPlushiesPageMain() {
     }
     function subbysPolicyResetEvidence(fps=true,workload=true){
         const st=subbysAdaptiveState,signal=subbysPolicyState.fps;
-        if(workload){st.slowCount=0;st.fastCount=0;st.lastSlow=0;st.lastMeasurementAt=null;}
+        if(workload){st.slowCount=0;st.fastCount=0;st.lastSlow=0;st.lastMeasurementAt=null;st.windowPressure=0;st.windowCost=0;}
         if(fps){signal.slow=0;signal.fast=0;signal.recent.length=0;}
     }
     function subbysPolicyEffectiveProfile(){
         const st=subbysAdaptiveState,cfg=essentialsConfig();
-        if(cfg.safeMode)return 'performance';
+        if(cfg.safeMode||isLowCpuMode())return 'performance';
         if(!st.automatic)return st.base;
-        if(isLowCpuMode())return 'performance';
         return SUBBYS_PROFILE_ORDER[Math.min(SUBBYS_PROFILE_ORDER.indexOf(st.base),
             SUBBYS_PROFILE_ORDER.indexOf(st.workload))];
     }
@@ -4566,15 +4577,24 @@ function SubbysPlushiesPageMain() {
             subbysPolicyMarkTransition(now,'addon-cost-recovered');subbysPolicyReconcile('addon-cost-recovered');
         }
     }
-    function subbysAdaptiveSample(ms){
+    function subbysAdaptiveSample(ms,frameBudget=null,pending=0){
         const st=subbysAdaptiveState;
         if(!st.automatic||!subbysPolicyRoomVisible()||!Number.isFinite(ms)||ms<0||
             isLowCpuMode()||essentialsConfig().safeMode)return;
         const now=Date.now();
-        if(st.lastMeasurementAt!==null&&now-st.lastMeasurementAt<250)return;
-        st.lastMeasurementAt=now;st.measurements++;
-        if(ms>=10){st.slowCount++;st.fastCount=0;st.lastSlow=now;}
-        else if(ms<3){st.fastCount++;st.slowCount=Math.max(0,st.slowCount-1);}
+        // Aggregate instead of letting the first cheap chat callback hide a
+        // later expensive frame. A full queue budget with work left is pressure
+        // even if no single callback reached the old 10 ms threshold.
+        const budgeted=Number.isFinite(frameBudget)&&frameBudget>0;
+        st.windowCost=Math.max(st.windowCost,ms);
+        if(ms>=10||(budgeted&&(ms>frameBudget+1||(pending>0&&ms>=frameBudget*.85))))
+            st.windowPressure=1;
+        if(st.lastMeasurementAt===null){st.lastMeasurementAt=now;return;}
+        if(now-st.lastMeasurementAt<250)return;
+        const pressure=st.windowPressure,cost=st.windowCost;
+        st.windowPressure=0;st.windowCost=0;st.lastMeasurementAt=now;st.measurements++;
+        if(pressure){st.slowCount++;st.fastCount=0;st.lastSlow=now;}
+        else if(cost<3){st.fastCount++;st.slowCount=Math.max(0,st.slowCount-1);}
         else{st.fastCount=0;st.slowCount=Math.max(0,st.slowCount-1);}
         subbysPolicyEvaluate(now);
     }
@@ -9621,13 +9641,20 @@ function SubbysPlushiesPageMain() {
         const members = roster.includes(window.Player) ? roster : [...roster, window.Player];
         let winner = null;
         let bestScore = Infinity;
+        const now=Date.now(),scaleX=canvasRect.width/(Number(canvas.width)||2000),
+            scaleY=canvasRect.height/(Number(canvas.height)||1000);
+        if(scaleX<=0||scaleY<=0)return null;
         for (const C of members) {
             if (!addonPresenceCharacterVisible(C)) continue;
             const draw = characterChatRoomDraw(C);
-            if (!draw || !Number.isFinite(draw.at) || Date.now() - draw.at > 1200) continue;
-            const start = characterPointToScreen(C, 0, 0);
-            const end = characterPointToScreen(C, 500, 1000);
-            if (!start || !end) continue;
+            if (!draw || !Number.isFinite(draw.at) || now - draw.at > 1200) continue;
+            const metrics=characterDrawMetrics(C,draw);
+            if(!metrics)continue;
+            const baseX=draw.x+draw.zoom*metrics.xOffset,baseY=draw.y+draw.zoom*metrics.yOffset;
+            const a=applyDrawMatrix(draw,baseX,baseY);
+            const b=applyDrawMatrix(draw,baseX+500*metrics.scale,baseY+1000*metrics.scale);
+            const start={x:canvasRect.left+a.x*scaleX,y:canvasRect.top+a.y*scaleY};
+            const end={x:canvasRect.left+b.x*scaleX,y:canvasRect.top+b.y*scaleY};
             const left = Math.min(start.x, end.x);
             const right = Math.max(start.x, end.x);
             const top = Math.min(start.y, end.y);
@@ -9647,7 +9674,7 @@ function SubbysPlushiesPageMain() {
     }
     function refreshNativePresenceBadgeHover() {
         nativePresenceHoveredKey = nativePresenceHoveredCharacterKey();
-        if (nativePresenceHoveredKey && !nativePresenceDomBadges.has(nativePresenceHoveredKey)) {
+        if (nativePresenceHoveredKey) {
             const key = nativePresenceHoveredKey;
             const members = Array.isArray(window.ChatRoomCharacter) ? window.ChatRoomCharacter : [];
             const C = key === nativePresenceBadgeKey(window.Player) ? window.Player :
@@ -9840,7 +9867,8 @@ function SubbysPlushiesPageMain() {
         if (![left, top, width, height].every(Number.isFinite)) return false;
         const image = ensureNativePresenceDomBadge(C);
         if (!image) return false;
-        image.dataset.lastSubbysDrawAt = String(placement.at || Date.now());
+        const drawAt=String(placement.at || Date.now());
+        if(image.dataset.lastSubbysDrawAt!==drawAt)image.dataset.lastSubbysDrawAt=drawAt;
         gameSpeedWriteStyle(image, 'display', 'block');
         gameSpeedWriteStyle(image, 'left', `${Math.round(left)}px`);
         gameSpeedWriteStyle(image, 'top', `${Math.round(top)}px`);
@@ -9872,13 +9900,10 @@ function SubbysPlushiesPageMain() {
             if (!C || !placement) continue;
             try {
                 refreshCharacterPlushOverlaysFromNativeOverlay(C, placement);
-                if (addonPresenceCharacterVisible(C)) positionNativePresenceDomBadge(C, placement);
             } catch (e) {
                 warn("Deferred character-overlay plush rendering failed:", e);
             }
         }
-        if (nativePresenceHoverPointer || nativePresenceHoveredKey)
-            refreshNativePresenceBadgeHover();
         const now = Date.now();
         if (now - (flushNativePresenceOverlayWork.lastPruneAt || 0) > 1200) {
             flushNativePresenceOverlayWork.lastPruneAt = now;
@@ -9907,7 +9932,7 @@ function SubbysPlushiesPageMain() {
                 gameSpeedWriteStyle(image, 'display', "none");
             }
         }
-        if (inRoom && nativePresenceHoverPointer) refreshNativePresenceBadgeHover();
+        if (inRoom && nativePresenceHoverPointer) scheduleNativePresenceBadgeHoverRefresh();
     }
     function scheduleNativeBadgeExpiry() {
         if (nativePresenceBadgePruneTimer != null || !nativePresenceHoveredKey || !nativePresenceDomBadges.size) return;
@@ -9941,16 +9966,7 @@ function SubbysPlushiesPageMain() {
     }
     const gameSpeedRemotePositions = new Set();
     let gameSpeedRemotePositionsFrame = 0;
-    let gameSpeedRemotePositionGeneration=0;
     function gameSpeedQueueRemotePosition(member) {
-        if (!gameSpeedEnabled()) {
-            const generation=gameSpeedRemotePositionGeneration;
-            requestAnimationFrame(()=>{
-                if(generation===gameSpeedRemotePositionGeneration&&!document.hidden&&window.CurrentScreen==='ChatRoom')
-                    positionRemotePlushEmote(member);
-            });
-            return;
-        }
         gameSpeedMetrics.remoteRepositionRequests++;
         gameSpeedRemotePositions.add(member);
         if (!gameSpeedRemotePositionsFrame)
@@ -9972,7 +9988,6 @@ function SubbysPlushiesPageMain() {
             gameSpeedRemotePositionsFrame=subbysFrameRequest('presence','remote-position',gameSpeedFlushRemotePositions,'interactive');
     }
     function gameSpeedClearRemotePositions() {
-        ++gameSpeedRemotePositionGeneration;
         subbysFrameCancel('presence','remote-position');
         gameSpeedRemotePositionsFrame = 0;
         gameSpeedRemotePositions.clear();
@@ -10023,6 +10038,7 @@ function SubbysPlushiesPageMain() {
     }
     let nativePresenceDrawSampleAt=new WeakMap();
     let nativePresenceProfileClients=0; // Timings only during an explicit sampleRender().
+    let nativePresenceHoverSampleAt=0;
 
     // Times for the 10 Hz samples are CUMULATIVE since startup, not for the
     // most recent FPS sample. downstreamMs is the time inside next(args):
@@ -10073,15 +10089,23 @@ function SubbysPlushiesPageMain() {
             const now=Date.now();
             // BC still renders normally: only our non-essential placement
             // sampling is slightly less frequent in the existing Low CPU mode.
-            // Cheap room-wide activity test: no per-character membership maps
-            // on every drawn frame. A single active effect restores fast sampling.
-            const overlayActive=!!nativePresenceHoverPointer||!!nativePresenceHoveredKey||
-                petSuitRenderStates.size>0||remotePlushEmotes.size>0||
-                !!speechBubbleElement?.isConnected||!!plushStatusIconElement?.isConnected;
-            // Idle characters need infrequent placement probes for newly equipped
-            // effects; active overlays retain the original response speed.
-            const sampleGap=gameSpeedDrawSampleGap(now)*(overlayActive?1:6);
-            if(now-(nativePresenceDrawSampleAt.get(candidate)||0)<sampleGap){
+            // Most native frames need only the time check, not per-avatar maps.
+            const baseGap=gameSpeedDrawSampleGap(now);
+            const sinceSample=now-(nativePresenceDrawSampleAt.get(candidate)||0);
+            if(sinceSample<baseGap){
+                if(baseGap!==100)gameSpeedMetrics.adaptiveDrawSkips++;
+                nativePresenceDrawMetrics.skipped++;return next(args);
+            }
+            const memberId=Number(candidate.MemberNumber),localCandidate=candidate===window.Player||
+                (Number.isFinite(memberId)&&memberId===Number(window.Player?.MemberNumber));
+            const overlayActive=(petSuitRenderStates.size>0&&!!petSuitRenderStates.get(petSuitOverlayKey(candidate))?.active)||
+                remotePlushEmotes.has(memberId)||(localCandidate&&
+                (!!speechBubbleElement?.isConnected||!!plushStatusIconElement?.isConnected));
+            // A single active plush or pointer must not switch the entire room
+            // to the fast path. Hover hit-testing uses cached placements.
+            const hoverActive=!!nativePresenceHoverPointer&&characterHasAddonPresence(candidate);
+            const sampleGap=baseGap*(overlayActive?1:hoverActive?2:6);
+            if(sinceSample<sampleGap){
                 if (sampleGap !== 100) gameSpeedMetrics.adaptiveDrawSkips++;
                 nativePresenceDrawMetrics.skipped++;
                 return next(args);
@@ -10127,7 +10151,11 @@ function SubbysPlushiesPageMain() {
                     nativePresenceEffectProbeTimes.set(key, placement.at);
                     newlyRestrained = !!characterPetSuitItem(C) && isOurs(getHandheldItem(C));
                 }
-                const needsOverlay = !!nativePresenceHoverPointer || activeRestraintOverlay || newlyRestrained ||
+                if(nativePresenceHoverPointer&&placement.at-nativePresenceHoverSampleAt>=100){
+                    nativePresenceHoverSampleAt=placement.at;
+                    scheduleNativePresenceBadgeHoverRefresh();
+                }
+                const needsOverlay = activeRestraintOverlay || newlyRestrained ||
                     (Number.isFinite(member) && remotePlushEmotes.has(member)) ||
                     (local && (speechBubbleElement?.isConnected || plushStatusIconElement?.isConnected));
                 const last = nativePresenceCaptureTimes.get(key) || 0;
@@ -10236,6 +10264,7 @@ function SubbysPlushiesPageMain() {
         // Compare the same five-second period instead of lifetime counters.
         // Does not disable any features or third-party render hooks.
         sampleRender:async(duration=5000)=>{
+            const frameBefore=subbysFrameCoordinator.status();
             const counters=['calls','sampled','skipped','hiddenSkips','rosterRefreshes','profiledSamples',
                 'totalMs','downstreamMs','hookMs','queuedOverlays'];
             const start=Object.fromEntries(counters.map(k=>[k,nativePresenceDrawMetrics[k]]));
@@ -10246,7 +10275,14 @@ function SubbysPlushiesPageMain() {
             const delta=Object.fromEntries(counters.map(k=>[k,
                 Math.round(1000*(nativePresenceDrawMetrics[k]-start[k]))/1000]));
             const count=Math.max(1,delta.profiledSamples);
-            return {version:VERSION,fps,complete:!fps?.error,draw:{...delta,
+            const frameAfter=subbysFrameCoordinator.status();
+            const tasks=Object.fromEntries(Object.entries(frameAfter.tasks).map(([key,value])=>{
+                const before=frameBefore.tasks[key]||{calls:0,totalMs:0};
+                return [key,{calls:value.calls-before.calls,totalMs:+(value.totalMs-before.totalMs).toFixed(2)}];
+            }).filter(([,value])=>value.calls>0));
+            return {version:VERSION,fps,complete:!fps?.error,frameWork:{frames:frameAfter.frames-frameBefore.frames,
+                processed:frameAfter.processed-frameBefore.processed,budgetYields:frameAfter.budgetYields-frameBefore.budgetYields,
+                overBudgetFrames:frameAfter.overBudgetFrames-frameBefore.overBudgetFrames,pending:frameAfter.pending,tasks},draw:{...delta,
                 downstreamMeanMs:Math.round(1000*delta.downstreamMs/count)/1000,
                 subbysHookMeanMs:Math.round(1000*delta.hookMs/count)/1000,
                 downstreamSharePercent:Math.round(1000*delta.downstreamMs/Math.max(0.001,delta.totalMs))/10,
@@ -16316,7 +16352,7 @@ function SubbysPlushiesPageMain() {
         const performance = makeExtensionsSection("Performance mode");
         const performanceHint = document.createElement("div");
         performanceHint.textContent = settings.performanceMode === "low"
-            ? "Low CPU pauses optional idle/petting animations, reduces visual refresh checks, and lengthens recovery watchdogs. Manual actions and emotes still work."
+            ? "Low CPU uses the Performance visual profile, pauses optional idle/petting animations, reduces visual refresh checks, and lengthens recovery watchdogs. Manual actions and emotes still work."
             : "Normal mode keeps all optional local animations and standard refresh/watchdog timing.";
         Object.assign(performanceHint.style, { color: getExtensionsStyle().muted, fontSize: "12px", marginBottom: "9px", lineHeight: "1.4" });
         const performanceButtons = document.createElement("div");
@@ -16327,7 +16363,7 @@ function SubbysPlushiesPageMain() {
         );
         performance.append(performanceHint, performanceButtons,
             extensionsSettingRow('BC-Safe Speed Guard',
-                'Reduce redundant addon layout/style work and batch hover/remote plush updates. Does not change BC networking, character drawing, or third-party addons.',
+                'Throttle hover refreshes and skip unchanged plush indicator text. Core style-write deduplication and remote overlay batching are always active. Does not change BC networking or native drawing.',
                 gameSpeedEnabled(), () => gameSpeedSetOptions({ enabled: !gameSpeedEnabled() })),
             extensionsSettingRow('Experimental Long-Chat Paint Skipping',
                 'ON by default, including once for existing users. Browser-only content-visibility; all messages remain. If scrolling shifts, turn it OFF (your choice is saved).',
@@ -16335,7 +16371,7 @@ function SubbysPlushiesPageMain() {
                     experimentalChatPaint: !gameSpeedConfig().experimentalChatPaint
                 })));
         container.appendChild(performance);
-        const perf=makeExtensionsSection('Performance Engine 2.0');
+        const perf=makeExtensionsSection('Performance Engine 2.0 · hotfix');
         perf.append(essentialsH('p','One local policy for optional 1.5-second FPS sampling in visible rooms and addon workload. Manual CPU choices stay locked until Automatic is explicitly enabled. Profile automation is a separate opt-in. Browser frame cadence is not native game FPS. Safe mode temporarily locks policy controls.',{fontSize:'12px',color:getExtensionsStyle().muted}));
         const prow=essentialsH('div',null,{display:'flex',gap:'6px',flexWrap:'wrap'});
         for(const [id,label] of [['off','Off'],['automatic','Automatic']])prow.append(makeExtensionsButton(label,()=>essentialsSetBudget(id),{active:essentialsConfig().budget===id}));
@@ -34663,7 +34699,7 @@ function SubbysPlushiesPageMain() {
 (() => {
     "use strict";
     const BOOT_TAG = "[Subby's Plushies bootstrap]";
-    const VERSION = "4.1.0";
+    const VERSION = "4.1.1";
     const RUNTIME_ATTR = "data-subbys-plushies-runtime";
     const VERSION_ATTR = "data-subbys-plushies-version";
     function pageGlobalsVisible() {
