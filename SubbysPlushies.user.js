@@ -2,8 +2,8 @@
 // @name         Subby's Plushies & Essentials
 // @namespace    subbycat.subbysplushies
 // @author	     Marvelous
-// @version      4.1.1
-// @description  4.1.1 Performance hotfix: targeted hover, real frame pressure and Low CPU profile
+// @version      4.1.2
+// @description  4.1.2 Startup recovery: nonfatal compatibility warnings and isolated performance drawing
 // @released     2026-12-19
 // @homepageURL   https://github.com/marvelous-bc/subby-plushies
 // @supportURL    https://github.com/marvelous-bc/subby-plushies/issues
@@ -34,7 +34,7 @@
 // ==/UserScript==
 function SubbysPlushiesPageMain() {
     "use strict";
-    const VERSION = "4.1.1";
+    const VERSION = "4.1.2";
     try {
         document.documentElement?.setAttribute("data-subbys-plushies-runtime", "main-world-active");
         document.documentElement?.setAttribute("data-subbys-plushies-version", VERSION);
@@ -10047,7 +10047,7 @@ function SubbysPlushiesPageMain() {
     // RAF/DOM work is separate and is intentionally not claimed here.
     const nativePresenceDrawMetrics={calls:0,sampled:0,skipped:0,hiddenSkips:0,
         rosterRefreshes:0,idleSamples:0,activeSamples:0,profiledSamples:0,totalMs:0,downstreamMs:0,hookMs:0,
-        maxDownstreamMs:0,maxHookMs:0,queuedOverlays:0};
+        maxDownstreamMs:0,maxHookMs:0,queuedOverlays:0,overlayErrors:0};
     let nativePresenceRosterExpires = 0;
     let nativePresenceRosterSource = null;
     const nativePresenceRoomMembers = new Set();
@@ -10068,24 +10068,18 @@ function SubbysPlushiesPageMain() {
         }
         return nativePresenceRoomMembers.has(member);
     }
-    function installNativeAddonPresenceOverlayHook({ scheduleRetry = true } = {}) {
-        if (nativePresenceChatRoomRunHooked) return true;
-        if (typeof window.DrawCharacter !== "function") {
-            if (scheduleRetry) scheduleNativeAddonPresenceOverlayRetry("DrawCharacter unavailable");
-            return false;
-        }
-        const hooked = installHook("DrawCharacter", 10000, (args, next) => {
+    function nativePresenceDrawPreparation(args) {
             // ModSDK invokes this on every character every frame. Sampling
             // placement at 10 Hz is plenty for hover badges and saves all the
             // room-roster lookups, maps and allocations on intermediate frames.
             nativePresenceDrawMetrics.calls++;
-            if(window.CurrentScreen!=='ChatRoom')return next(args);
-            if(document.hidden){nativePresenceDrawMetrics.hiddenSkips++;return next(args);}
+            if(window.CurrentScreen!=='ChatRoom')return null;
+            if(document.hidden){nativePresenceDrawMetrics.hiddenSkips++;return null;}
             const options = args[4];
             const destination = options?.destCanvas ?? args[5];
-            if (options?.drawAvatar === false || (destination && destination !== window.MainCanvas)) return next(args);
+            if (options?.drawAvatar === false || (destination && destination !== window.MainCanvas)) return null;
             const candidate=args?.[0];
-            if(!candidate||typeof candidate!=='object')return next(args);
+            if(!candidate||typeof candidate!=='object')return null;
             const now=Date.now();
             // BC still renders normally: only our non-essential placement
             // sampling is slightly less frequent in the existing Low CPU mode.
@@ -10094,7 +10088,7 @@ function SubbysPlushiesPageMain() {
             const sinceSample=now-(nativePresenceDrawSampleAt.get(candidate)||0);
             if(sinceSample<baseGap){
                 if(baseGap!==100)gameSpeedMetrics.adaptiveDrawSkips++;
-                nativePresenceDrawMetrics.skipped++;return next(args);
+                nativePresenceDrawMetrics.skipped++;return null;
             }
             const memberId=Number(candidate.MemberNumber),localCandidate=candidate===window.Player||
                 (Number.isFinite(memberId)&&memberId===Number(window.Player?.MemberNumber));
@@ -10108,7 +10102,7 @@ function SubbysPlushiesPageMain() {
             if(sinceSample<sampleGap){
                 if (sampleGap !== 100) gameSpeedMetrics.adaptiveDrawSkips++;
                 nativePresenceDrawMetrics.skipped++;
-                return next(args);
+                return null;
             }
             nativePresenceDrawSampleAt.set(candidate,now);
             nativePresenceDrawMetrics.sampled++;
@@ -10134,55 +10128,75 @@ function SubbysPlushiesPageMain() {
                     }
                 }
             }
-            // Measure downstream drawing separately from our hook. The
-            // previous totalMs mistakenly appeared to measure addon CPU.
+            return {C, placement, profileDraw, sampledStart};
+    }
+    function nativePresenceReportOverlayError(e) {
+        nativePresenceDrawMetrics.overlayErrors++;
+        if (nativePresenceDrawMetrics.overlayErrors === 1)
+            warn("Optional presence drawing failed; native drawing will continue:", e);
+    }
+    function installNativeAddonPresenceOverlayHook({ scheduleRetry = true } = {}) {
+        if (nativePresenceChatRoomRunHooked) return true;
+        if (typeof window.DrawCharacter !== "function") {
+            if (scheduleRetry) scheduleNativeAddonPresenceOverlayRetry("DrawCharacter unavailable");
+            return false;
+        }
+        const hooked = installHook("DrawCharacter", 10000, (args, next) => {
+            let prepared;
+            try { prepared = nativePresenceDrawPreparation(args); }
+            catch (e) { nativePresenceReportOverlayError(e); }
+            if (!prepared) return next(args);
+            const {C, placement, profileDraw, sampledStart} = prepared;
             const downstreamStart = profileDraw?performance.now():0;
+            // Never catch or retry native/downstream errors as addon failures.
             const result = next(args);
             const downstreamEnd = profileDraw?performance.now():0;
-            if (placement) {
-                rememberVisibleOverlayPlacement(C, placement);
-                const key = nativePresenceBadgeKey(C);
-                const member = Number(C.MemberNumber);
-                const local = C === window.Player || member === Number(window.Player?.MemberNumber);
-                const activeRestraintOverlay = !!petSuitRenderStates.get(petSuitOverlayKey(C))?.active;
-                const lastProbe = nativePresenceEffectProbeTimes.get(key) || 0;
-                let newlyRestrained = false;
-                if (!activeRestraintOverlay && placement.at - lastProbe >= 1500) {
-                    nativePresenceEffectProbeTimes.set(key, placement.at);
-                    newlyRestrained = !!characterPetSuitItem(C) && isOurs(getHandheldItem(C));
+            try {
+                if (placement) {
+                    rememberVisibleOverlayPlacement(C, placement);
+                    const key = nativePresenceBadgeKey(C);
+                    const member = Number(C.MemberNumber);
+                    const local = C === window.Player || member === Number(window.Player?.MemberNumber);
+                    const activeRestraintOverlay = !!petSuitRenderStates.get(petSuitOverlayKey(C))?.active;
+                    const lastProbe = nativePresenceEffectProbeTimes.get(key) || 0;
+                    let newlyRestrained = false;
+                    if (!activeRestraintOverlay && placement.at - lastProbe >= 1500) {
+                        nativePresenceEffectProbeTimes.set(key, placement.at);
+                        newlyRestrained = !!characterPetSuitItem(C) && isOurs(getHandheldItem(C));
+                    }
+                    if(nativePresenceHoverPointer&&placement.at-nativePresenceHoverSampleAt>=100){
+                        nativePresenceHoverSampleAt=placement.at;
+                        scheduleNativePresenceBadgeHoverRefresh();
+                    }
+                    const needsOverlay = activeRestraintOverlay || newlyRestrained ||
+                        (Number.isFinite(member) && remotePlushEmotes.has(member)) ||
+                        (local && (speechBubbleElement?.isConnected || plushStatusIconElement?.isConnected));
+                    const last = nativePresenceCaptureTimes.get(key) || 0;
+                    if (needsOverlay && (placement.at - last >= 100 || !last)) {
+                        nativePresenceCaptureTimes.set(key, placement.at);
+                        if (queueNativePresenceOverlayWork(C, placement)) nativePresenceDrawMetrics.queuedOverlays++;
+                    }
+                    lastNativePresenceOverlayContext = {
+                        member: Number(C.MemberNumber) || null,
+                        x: placement.x,
+                        y: placement.y,
+                        zoom: placement.zoom,
+                        source: placement.source,
+                        at: placement.at,
+                    };
                 }
-                if(nativePresenceHoverPointer&&placement.at-nativePresenceHoverSampleAt>=100){
-                    nativePresenceHoverSampleAt=placement.at;
-                    scheduleNativePresenceBadgeHoverRefresh();
+                if(profileDraw){
+                    nativePresenceDrawMetrics.profiledSamples++;
+                    const hookEnd=performance.now();
+                    const downstreamCost=Math.max(0,downstreamEnd-downstreamStart);
+                    const ownCost=Math.max(0,(downstreamStart-sampledStart)+(hookEnd-downstreamEnd));
+                    nativePresenceDrawMetrics.downstreamMs+=downstreamCost;
+                    nativePresenceDrawMetrics.hookMs+=ownCost;
+                    nativePresenceDrawMetrics.maxDownstreamMs=Math.max(nativePresenceDrawMetrics.maxDownstreamMs,downstreamCost);
+                    nativePresenceDrawMetrics.maxHookMs=Math.max(nativePresenceDrawMetrics.maxHookMs,ownCost);
+                    nativePresenceDrawMetrics.totalMs+=hookEnd-sampledStart;
                 }
-                const needsOverlay = activeRestraintOverlay || newlyRestrained ||
-                    (Number.isFinite(member) && remotePlushEmotes.has(member)) ||
-                    (local && (speechBubbleElement?.isConnected || plushStatusIconElement?.isConnected));
-                const last = nativePresenceCaptureTimes.get(key) || 0;
-                if (needsOverlay && (placement.at - last >= 100 || !last)) {
-                    nativePresenceCaptureTimes.set(key, placement.at);
-                    if (queueNativePresenceOverlayWork(C, placement)) nativePresenceDrawMetrics.queuedOverlays++;
-                }
-                lastNativePresenceOverlayContext = {
-                    member: Number(C.MemberNumber) || null,
-                    x: placement.x,
-                    y: placement.y,
-                    zoom: placement.zoom,
-                    source: placement.source,
-                    at: placement.at,
-                };
-            }
-            if(profileDraw){
-                nativePresenceDrawMetrics.profiledSamples++;
-                const hookEnd=performance.now();
-                const downstreamCost=Math.max(0,downstreamEnd-downstreamStart);
-                const ownCost=Math.max(0,(downstreamStart-sampledStart)+(hookEnd-downstreamEnd));
-                nativePresenceDrawMetrics.downstreamMs+=downstreamCost;
-                nativePresenceDrawMetrics.hookMs+=ownCost;
-                nativePresenceDrawMetrics.maxDownstreamMs=Math.max(nativePresenceDrawMetrics.maxDownstreamMs,downstreamCost);
-                nativePresenceDrawMetrics.maxHookMs=Math.max(nativePresenceDrawMetrics.maxHookMs,ownCost);
-                nativePresenceDrawMetrics.totalMs+=hookEnd-sampledStart;
-            }
+            } catch (e) { nativePresenceReportOverlayError(e); }
             return result;
         });
         nativePresenceChatRoomRunHooked = hooked;
@@ -30391,14 +30405,15 @@ function SubbysPlushiesPageMain() {
     }
     function validate() {
         const problems = [];
+        const critical = [];
         const asset = AssetGet(FAMILY, GROUP, ASSET_NAME);
         if (!asset) {
-            problems.push("AssetGet returned null.");
+            critical.push("AssetGet returned null.");
         } else {
             if (!Array.isArray(asset.Layer) || asset.Layer.length !== PLUSHES.length) {
-                problems.push(`Expected ${PLUSHES.length} layers.`);
+                critical.push(`Expected ${PLUSHES.length} layers.`);
             }
-            if (!asset.Extended) problems.push("Asset is not marked Extended.");
+            if (!asset.Extended) critical.push("Asset is not marked Extended.");
             if (!Array.isArray(asset.AllowActivity) || !asset.AllowActivity.includes(HUG_TIGHTLY_ACTIVITY_NAME)) {
                 problems.push("Asset does not expose the Hug Tightly activity.");
             }
@@ -30412,33 +30427,33 @@ function SubbysPlushiesPageMain() {
             }
             const expectedArchetype = resolveModularArchetype();
             if (expectedArchetype != null && asset.Archetype !== expectedArchetype) {
-                problems.push(`Unexpected Archetype: ${String(asset.Archetype)}.`);
+                critical.push(`Unexpected Archetype: ${String(asset.Archetype)}.`);
             }
             if (typeof ExtendedItemGetData === "function") {
                 try {
                     const extendedData = ExtendedItemGetData(asset, asset.Archetype);
                     if (!extendedData || typeof extendedData !== "object") {
-                        problems.push("ExtendedItem modular lookup did not register SubbysPlushies.");
+                        critical.push("ExtendedItem modular lookup did not register SubbysPlushies.");
                     }
                 } catch (e) {
-                    problems.push(`ExtendedItem modular lookup failed: ${String(e)}`);
+                    critical.push(`ExtendedItem modular lookup failed: ${String(e)}`);
                 }
             }
         }
         const addonAsset = AssetGet(FAMILY, ADDON_GROUP, ASSET_NAME);
         if (!addonAsset) {
-            problems.push(`AssetGet returned null for ${ADDON_GROUP}.`);
+            critical.push(`AssetGet returned null for ${ADDON_GROUP}.`);
         } else {
             if (!Array.isArray(addonAsset.Layer) || addonAsset.Layer.length !== PLUSHES.length) {
-                problems.push(`Expected ${PLUSHES.length} ItemAddon plush layers.`);
+                critical.push(`Expected ${PLUSHES.length} ItemAddon plush layers.`);
             }
-            if (!addonAsset.Extended) problems.push("ItemAddon plush asset is not marked Extended.");
+            if (!addonAsset.Extended) critical.push("ItemAddon plush asset is not marked Extended.");
             if (typeof ExtendedItemGetData === "function") {
                 try {
                     const extendedData = ExtendedItemGetData(addonAsset, addonAsset.Archetype);
-                    if (!extendedData || typeof extendedData !== "object") problems.push("ItemAddon modular lookup did not register SubbysPlushies.");
+                    if (!extendedData || typeof extendedData !== "object") critical.push("ItemAddon modular lookup did not register SubbysPlushies.");
                 } catch (e) {
-                    problems.push(`ItemAddon ExtendedItem modular lookup failed: ${String(e)}`);
+                    critical.push(`ItemAddon ExtendedItem modular lookup failed: ${String(e)}`);
                 }
             }
         }
@@ -30489,16 +30504,21 @@ function SubbysPlushiesPageMain() {
             const prefix = extendedPrefixForGroup(groupName);
             for (const suffix of ["Init", "Load", "Draw", "Click"]) {
                 if (typeof window[`${prefix}${suffix}`] !== "function") {
-                    problems.push(`Missing standalone ExtendedItem callback for ${groupName}: ${suffix}.`);
+                    critical.push(`Missing standalone ExtendedItem callback for ${groupName}: ${suffix}.`);
                 }
             }
         }
         if (problems.length) {
+            for (const problem of problems) optionalStartupErrors.push({step: "post-registration-validation", error: problem});
+            warn("Optional compatibility checks reported warnings; core assets are checked separately.");
+            console.table(problems);
+        }
+        if (critical.length) {
             failed = true;
             ready = false;
-            error("SAFETY CHECK FAILED:");
-            console.table(problems);
-            return false;
+            error("CORE ASSET SAFETY CHECK FAILED:");
+            console.table(critical);
+            throw new Error("Core asset validation failed: " + critical.join(" "));
         }
         ready = true;
         failed = false;
@@ -34611,12 +34631,14 @@ function SubbysPlushiesPageMain() {
         // The harmonizer has its own UI lifecycle. Do not initialize its watchers
         // before the core plushie, wardrobe and menu systems finish startup.
         optionalStartupStep("performance-budget", essentialsStartBudget);
-        if(essentialsConfig().safeMode){
-            const flags=getFeatureSettings();
-            for(const flag of ESSENTIALS_SAFE_FLAGS)if(flags[flag])setFeatureSetting(flag,false);
-            if(flags.performanceMode!=='low')subbysApplyPerformanceMode('low','safe-startup');
-            else subbysPolicyReconcile('safe-startup');
-        }
+        optionalStartupStep("safe-mode-reconciliation", () => {
+            if(essentialsConfig().safeMode){
+                const flags=getFeatureSettings();
+                for(const flag of ESSENTIALS_SAFE_FLAGS)if(flags[flag])setFeatureSetting(flag,false);
+                if(flags.performanceMode!=='low')subbysApplyPerformanceMode('low','safe-startup');
+                else subbysPolicyReconcile('safe-startup');
+            }
+        });
         optionalStartupStep("mascot-ui-safety", installRoomMascotUiSafety);
         optionalStartupStep("R133-character-selection-timing", installR133CharacterSelectionTiming);
         // Some beta/R133 builds expose optional selection entrypoints later.
@@ -34645,10 +34667,7 @@ function SubbysPlushiesPageMain() {
         // Some modded R133 clients have incomplete optional BC activity/text registries.
         // The native plush assets have already been installed at this point. Validation
         // errors are diagnostic, not grounds to disable the entire Essentials UI.
-        if (!validate()) {
-            optionalStartupErrors.push({step: "post-registration-validation", error: "One or more compatibility checks failed; run /plushiedebug."});
-            warn("One or more validation checks failed, but the core addon will remain available. Run /plushiedebug.");
-        }
+        validate(); // Optional warnings remain diagnostic; structural failures throw.
         optionalStartupStep("achievements", () => checkAchievements(true));
         optionalStartupStep("automatic-update-check", scheduleAutomaticUpdateCheck);
         setStartupStage("ready");
@@ -34699,7 +34718,7 @@ function SubbysPlushiesPageMain() {
 (() => {
     "use strict";
     const BOOT_TAG = "[Subby's Plushies bootstrap]";
-    const VERSION = "4.1.1";
+    const VERSION = "4.1.2";
     const RUNTIME_ATTR = "data-subbys-plushies-runtime";
     const VERSION_ATTR = "data-subbys-plushies-version";
     function pageGlobalsVisible() {
@@ -34751,6 +34770,7 @@ function SubbysPlushiesPageMain() {
                     console.log(BOOT_TAG, `Started v${VERSION} in Bondage Club's main world.`);
                 } catch (e) {
                     exposeBootstrapDiag("main-threw");
+                    try { document.documentElement?.setAttribute("data-subbys-plushies-startup", "main-threw"); } catch (_) {}
                     try { if (window.__SUBBYS_PLUSHIES_ACTIVE__ === VERSION && !window.SubbysPlushies)
                         delete window.__SUBBYS_PLUSHIES_ACTIVE__; } catch (_) {}
                     console.error(BOOT_TAG, "Main-world startup threw:", e);
