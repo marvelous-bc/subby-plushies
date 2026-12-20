@@ -2,8 +2,8 @@
 // @name         Subby's Plushies & Essentials
 // @namespace    subbycat.subbysplushies
 // @author	     Marvelous
-// @version      4.1.2
-// @description  4.1.2 Startup recovery: nonfatal compatibility warnings and isolated performance drawing
+// @version      4.1.3
+// @description  4.1.3 Native BC custom-item crafting for plushies
 // @released     2026-12-19
 // @homepageURL   https://github.com/marvelous-bc/subby-plushies
 // @supportURL    https://github.com/marvelous-bc/subby-plushies/issues
@@ -34,7 +34,7 @@
 // ==/UserScript==
 function SubbysPlushiesPageMain() {
     "use strict";
-    const VERSION = "4.1.2";
+    const VERSION = "4.1.3";
     try {
         document.documentElement?.setAttribute("data-subbys-plushies-runtime", "main-world-active");
         document.documentElement?.setAttribute("data-subbys-plushies-version", VERSION);
@@ -12997,10 +12997,14 @@ function SubbysPlushiesPageMain() {
         const option = canonicalWirePlushOption(getItemPlushOption(item));
         return validPlushOption(option) ? (PLUSH_NAMES[option] || "Plushie") : "Plushie";
     }
+    function craftedPlushName(item) {
+        if (!isOurs(item) || typeof item.Craft?.Name !== 'string') return '';
+        return item.Craft.Name.replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 100);
+    }
     function dragTargetLabel(groupName = getDragTargetGroup()) {
         const item = getInventoryItem(window.Player, groupName);
         const slot = groupName === ADDON_GROUP ? "Body (Ceiling Rope slot)" : "Handheld";
-        return isOurs(item) ? `${slot} — ${plushNameForItem(item)}` : `${slot} — not equipped`;
+        return isOurs(item) ? `${slot} — ${craftedPlushName(item) || plushNameForItem(item)}` : `${slot} — not equipped`;
     }
     function getDragTargetGroup() {
         if (!dragTargetGroupState) {
@@ -21753,9 +21757,15 @@ function SubbysPlushiesPageMain() {
         const targetPronouns = context.targetPronouns || characterPronouns(context.targetCharacter);
         const ownerPronouns = context.self ? sourcePronouns : targetPronouns;
         const plushName = String(context.plushName || currentPlushName() || "plushie").trim() || "plushie";
+        const held = context.sourceCharacter ? getHeld(context.sourceCharacter) : null;
+        const craftName = isOurs(held) && plushNameForItem(held) === plushName ? craftedPlushName(held) : '';
         const plushPhrase = /^plushie$/i.test(plushName)
             ? `${sourcePronouns.possessive} plushie`
             : `${sourcePronouns.possessive} ${plushName} plushie`;
+        // Defer custom labels until after character/pronoun substitution so a
+        // name containing a token or replacement metacharacter stays literal.
+        const craftToken = '\u0000SubbyCraftLabel\u0000';
+        const phrase = craftName ? craftToken : plushPhrase;
         let text = String(template || "")
             .replaceAll("{SourceSubject}", sourcePronouns.subject)
             .replaceAll("{SourceObject}", sourcePronouns.object)
@@ -21767,8 +21777,8 @@ function SubbysPlushiesPageMain() {
             .replaceAll("{TargetReflexive}", targetPronouns.reflexive)
             .replaceAll("{SourcePossessiveName}", dialoguePossessiveName(sourceName))
             .replaceAll("{TargetPossessiveName}", dialoguePossessiveName(targetName))
-            .replaceAll("{Plushie}", plushPhrase)
-            .replaceAll("the plushie", plushPhrase);
+            .replaceAll("{Plushie}", () => phrase)
+            .replaceAll("the plushie", () => phrase);
         text = text
             .replace(/\btheir\b/gi, ownerPronouns.possessive)
             .replace(/\btheirs\b/gi, ownerPronouns.possessive === "his" ? "his" : `${ownerPronouns.possessive}s`)
@@ -21779,7 +21789,7 @@ function SubbysPlushiesPageMain() {
             .replaceAll("{Source}", sourceName)
             .replaceAll("{Target}", targetName);
         text = text.replace(/([A-Za-z0-9_ -]+)'s's\b/g, "$1's");
-        return text;
+        return craftName ? text.replaceAll(craftToken, () => `${sourcePronouns.possessive} plushie named ${craftName}`) : text;
     }
     function characterPronouns(C) {
         const SHE = Object.freeze({ subject: "she", object: "her", possessive: "her", reflexive: "herself" });
@@ -28650,6 +28660,7 @@ function SubbysPlushiesPageMain() {
         return {
             Name: ASSET_NAME,
             Description: DISPLAY_NAME,
+            CraftGroup: ASSET_NAME,
             Value: 0,
             Difficulty: 0,
             Random: false,
@@ -28842,10 +28853,78 @@ function SubbysPlushiesPageMain() {
             asset.Extended = true;
             if (asset.Archetype == null) asset.Archetype = resolveModularArchetype();
             asset.Description = DISPLAY_NAME;
+            asset.CraftGroup = ASSET_NAME;
             registerNativeModularData(asset, groupName);
             if (groupName === GROUP) primaryAsset = asset;
         }
         return primaryAsset || AssetGet(FAMILY, GROUP, ASSET_NAME);
+    }
+    // Register the existing native modular asset in BC's crafting lookup. No
+    // synthetic asset per craft, inventory grants, custom save codec or server writes.
+    const plushCraftState = { hooks: [], lastError: '', lastReason: '', registered: [] };
+    function plushCraftRegistry() {
+        // Recent BC releases can expose this as a global lexical binding rather
+        // than a property on window. Never create a replacement global table.
+        try {
+            const table = typeof CraftingAssets !== 'undefined' ? CraftingAssets : window.CraftingAssets;
+            return table && typeof table === 'object' && !Array.isArray(table) && !(table instanceof Map) ? table : null;
+        } catch (_) { return null; }
+    }
+    function syncPlushCrafting(reason = 'manual') {
+        plushCraftState.lastReason = reason;
+        try {
+            const table = plushCraftRegistry();
+            if (!table) return false;
+            // Do not prepopulate an uninitialized cache: BC may use emptiness to
+            // decide when to construct its complete native crafting catalog.
+            if (!Object.keys(table).length) return false;
+            const existing = table[ASSET_NAME];
+            if (existing != null && !Array.isArray(existing)) return false;
+            const next = (existing || []).slice();
+            for (const group of PLUSH_GROUPS) {
+                const asset = window.AssetGet?.(FAMILY, group, ASSET_NAME);
+                if (!asset || asset.Name !== ASSET_NAME || asset.Group?.Name !== group) continue;
+                const index = next.findIndex(a => a?.Name === ASSET_NAME && a?.Group?.Name === group);
+                if (index < 0) next.push(asset);
+                else if (next[index] !== asset) next[index] = asset;
+            }
+            if (!next.length) return false;
+            if (!existing || next.length !== existing.length || next.some((a,i) => a !== existing[i]))
+                table[ASSET_NAME] = next;
+            plushCraftState.registered = next.filter(a => a?.Name === ASSET_NAME && PLUSH_GROUPS.includes(a?.Group?.Name)).map(a => a.Group.Name);
+            plushCraftState.lastError = '';
+            return plushCraftState.registered.length > 0;
+        } catch (e) { plushCraftState.lastError = String(e?.message || e); return false; }
+    }
+    function installPlushCrafting() {
+        syncPlushCrafting('asset registration');
+        if (!plushCraftState.hooks.includes('CraftingLoad') && typeof window.CraftingLoad === 'function') {
+            if (installHook('CraftingLoad', 10000, (args, next) => {
+                syncPlushCrafting('before crafting load');
+                const result = next(args);
+                syncPlushCrafting('after crafting load');
+                if (result && typeof result.then === 'function') {
+                    // Observe async initialization without changing the native return value.
+                    void Promise.resolve(result).then(() => syncPlushCrafting('async crafting load'), () => {});
+                }
+                return result;
+            })) plushCraftState.hooks.push('CraftingLoad');
+        }
+        if (!plushCraftState.hooks.includes('CraftingValidate') && typeof window.CraftingValidate === 'function') {
+            if (installHook('CraftingValidate', 10000, (args, next) => {
+                if (args.some(value => value?.Item === ASSET_NAME || value?.Craft?.Item === ASSET_NAME))
+                    syncPlushCrafting('native plush craft validation');
+                return next(args);
+            })) plushCraftState.hooks.push('CraftingValidate');
+        }
+        window.SubbysPlushiesCrafting = Object.freeze({
+            status: () => ({ version: VERSION, nativeRegistry: !!plushCraftRegistry(),
+                groups: (Array.isArray(plushCraftRegistry()?.[ASSET_NAME]) ? plushCraftRegistry()[ASSET_NAME] : []).filter(a => a?.Name === ASSET_NAME && PLUSH_GROUPS.includes(a?.Group?.Name)).map(a => a.Group.Name),
+                hooks: [...plushCraftState.hooks], lastReason: plushCraftState.lastReason,
+                lastError: plushCraftState.lastError, storage: 'BC native crafting library' }),
+            refresh: () => syncPlushCrafting('manual refresh'),
+        });
+        return true;
     }
     function wardrobeCatalogStatus(entry) {
         const group = findRuntimeAssetGroup(entry.group);
@@ -29683,6 +29762,7 @@ function SubbysPlushiesPageMain() {
         log(`Wardrobe ${wardrobeState.status}: ${wardrobeState.registered.join(", ") || "none"}.`);
         return wardrobeState.status === "registered-native";
     }
+    const plushCraftNativeCallbacks = new Map();
     function ensureExtendedCallbacks() {
         const load = () => {
             plushMenuPage = "characters";
@@ -29698,10 +29778,23 @@ function SubbysPlushiesPageMain() {
         };
         for (const groupName of PLUSH_GROUPS) {
             const prefix = extendedPrefixForGroup(groupName);
-            window[`${prefix}Init`] = () => {};
-            window[`${prefix}Load`] = load;
-            window[`${prefix}Draw`] = draw;
-            window[`${prefix}Click`] = click;
+            const fallbacks = { Init: () => {}, Load: load, Draw: draw, Click: click };
+            for (const suffix of Object.keys(fallbacks)) {
+                const key = `${prefix}${suffix}`;
+                if (!plushCraftNativeCallbacks.has(key))
+                    plushCraftNativeCallbacks.set(key, typeof window[key] === 'function' ? window[key] : null);
+            }
+            const nativeEditorAvailable = ['Load', 'Draw', 'Click'].every(suffix => plushCraftNativeCallbacks.get(`${prefix}${suffix}`));
+            for (const [suffix, fallback] of Object.entries(fallbacks)) {
+                const key = `${prefix}${suffix}`;
+                const native = plushCraftNativeCallbacks.get(key);
+                window[key] = function (...args) {
+                    // BC owns the crafting preview and commits its ItemProperty.
+                    // Prefer a complete generated native modular editor in that screen.
+                    if (window.CurrentScreen === 'Crafting' && nativeEditorAvailable && native) return native.apply(this, args);
+                    return fallback.apply(this, args);
+                };
+            }
         }
     }
     function searchResults() {
@@ -30119,6 +30212,35 @@ function SubbysPlushiesPageMain() {
     }
     function clickCustomPlushMenu() {
         if (nativeLayeringVisible()) return true;
+        if (window.CurrentScreen === 'Crafting') {
+            if (mouseInRect({ x: MENU.CloseX, y: MENU.CloseY, w: MENU.CloseW, h: MENU.CloseH })) {
+                closeCustomPlushMenu(); return true;
+            }
+            if (plushMenuPage === 'subbycat') {
+                if (mouseInRect(USE_MENU_BACK_RECT)) {
+                    plushMenuPage = 'characters'; plushMenuListPage = 0;
+                    window.setTimeout(refreshPlushSearchInput, 0); return true;
+                }
+                for (const [index, entry] of SUBBYCAT_MENU.entries()) {
+                    if (mouseInRect(menuRect('subbycat', index))) { setPlushOption(entry.option); return true; }
+                }
+                return true;
+            }
+            const page = menuPageNavigation(currentCharacterMenuEntries());
+            if (page.hasPrevious && page.hasNext && mouseInRect(USE_MENU_PREVIOUS_RECT)) {
+                plushMenuListPage--; return true;
+            }
+            if (page.label && mouseInRect(USE_MENU_NAV_RECT)) {
+                plushMenuListPage += page.direction; return true;
+            }
+            for (const [index, entry] of page.items.entries()) {
+                if (!mouseInRect(menuGridRect(index))) continue;
+                if (entry.submenu) { plushMenuPage = 'subbycat'; plushMenuListPage = 0; removePlushSearchInput(); }
+                else if (validPublicPlushOption(entry.option)) setPlushOption(entry.option);
+                return true;
+            }
+            return true;
+        }
         if (mouseInRect({ x: MENU.CloseX, y: MENU.CloseY, w: MENU.CloseW, h: MENU.CloseH })) {
             closeCustomPlushMenu();
             return true;
@@ -30387,6 +30509,18 @@ function SubbysPlushiesPageMain() {
         if (blockLockedPlushMutation(item, "change its character")) return false;
         const wireOption = publicToWirePlushOption(optionIndex);
         void ensureRenderImage(wireOption);
+        if (window.CurrentScreen === 'Crafting') {
+            // Never mutate equipped player items or progress from a craft preview.
+            if (C === window.Player || isLocalPlayerCharacter(C) || item !== window.DialogFocusItem ||
+                getEquippedPlushItems(window.Player).includes(item)) return false;
+            const previousLast = lastPlushOption;
+            try {
+                if (!setItemPlushState(item, wireOption)) return false;
+                ensureNativeTransform(item);
+                refresh(C, false);
+                return true;
+            } finally { lastPlushOption = previousLast; }
+        }
         const previousWireOption = getItemPlushOption(item);
         const previousOption = wireToPublicPlushOption(previousWireOption);
         const previousState = rememberCharacterPlushState(C, item);
@@ -34617,6 +34751,9 @@ function SubbysPlushiesPageMain() {
         void plushStartupArtwork.catch(e => warn("Background plush art preparation failed:", e));
         setStartupStage("registering-plush-assets");
         setupNativeAsset();
+        optionalStartupStep('native-plush-crafting', installPlushCrafting);
+        for (const delay of [1500, 5000, 12000])
+            window.setTimeout(() => optionalStartupStep('native-plush-crafting-retry', installPlushCrafting), delay);
         optionalStartupStep('plush-name-stability', plushNameInstallRecovery);
         try { installPlushStateHooks(); }
         catch (e) { warn("R133: some optional room/activity hooks could not be installed:", e); }
@@ -34718,7 +34855,7 @@ function SubbysPlushiesPageMain() {
 (() => {
     "use strict";
     const BOOT_TAG = "[Subby's Plushies bootstrap]";
-    const VERSION = "4.1.2";
+    const VERSION = "4.1.3";
     const RUNTIME_ATTR = "data-subbys-plushies-runtime";
     const VERSION_ATTR = "data-subbys-plushies-version";
     function pageGlobalsVisible() {
