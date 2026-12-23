@@ -2,8 +2,8 @@
 // @name         Subby's Plushies & Essentials - Cleanup Auto Launcher
 // @namespace    subbycat.subbysplushies.launcher.cleanup
 // @author       Marvelous
-// @version      2.4.5
-// @description  Native userscript loading with Electron-BC recovery and safe cache cleanup.
+// @version      2.5.0
+// @description  Loads the newest Subby's Plushies & Essentials from GitHub on every page load.
 // @homepageURL  https://github.com/marvelous-bc/subby-plushies
 // @supportURL   https://github.com/marvelous-bc/subby-plushies/issues
 // @updateURL    https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies-Launcher.user.js
@@ -34,12 +34,11 @@
 // @sandbox      raw
 // @inject-into  page
 // @grant        none
-// @require      https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies.user.js
 // ==/UserScript==
 
 (() => {
   'use strict';
-  const VERSION = '2.4.5';
+  const VERSION = '2.5.0';
   const TAG = '[Subbycat Native Launcher]';
   const SOURCE = 'https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies.user.js';
   const KEY = '__SUBBYS_PLUSHIES_CLEANUP_LAUNCHER__';
@@ -55,13 +54,11 @@
   ];
   const startedAt = Date.now();
   const state = {
-    launcherVersion: VERSION, method: 'native @require', source: SOURCE,
-    phase: 'waiting-for-addon', cleanedKeys: [], error: null,
-    fallbackAttempted: false, fallbackExecuted: false
+    launcherVersion: VERSION, method: null, source: SOURCE,
+    phase: 'starting', cleanedKeys: [], error: null, downloadedVersion: null, executed: false
   };
   let timer = null;
   let cleaned = false;
-  let globalsSince = null;
   const isEBC = () => Boolean(window.EBCContext);
   const errorText = e => String(e?.stack || e?.message || e);
 
@@ -109,53 +106,85 @@
     timer = null;
   }
 
-  async function recoverEBC() {
-    if (!isEBC() || state.fallbackAttempted || diagnostic().existingPlugin) return;
-    state.fallbackAttempted = true;
-    state.phase = 'ebc-downloading';
-    state.method = 'EBC fallback';
-    console.info(TAG, 'No native startup marker; requesting Essentials once.');
+  // Sanity checks, not cryptographic verification. Only the official URL is used. The
+  // display name is not checked, so renaming the plugin cannot lock anybody out.
+  function versionOf(source) {
+    if (source.length < 1000 || !source.includes('// ==UserScript==') ||
+        !/\/\/\s*@namespace\s+subbycat\.subbysplushies\s*(?:\r?\n|$)/.test(source) ||
+        !source.includes('__SUBBYS_PLUSHIES_ACTIVE__') ||
+        !source.includes('SubbysPlushiesBootstrapDiag')) {
+      throw new Error('Unexpected Essentials source; execution refused.');
+    }
+    return source.match(/\/\/\s*@version\s+(\S+)/)?.[1] || 'unknown';
+  }
+  async function download(cache) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 25000);
+    const timeout = setTimeout(() => controller.abort(), 30000);
     try {
-      const response = await fetch(SOURCE, {
-        cache: 'no-store', credentials: 'omit', signal: controller.signal
-      });
+      const response = await fetch(SOURCE, { cache, credentials: 'omit', signal: controller.signal });
       if (!response.ok) throw new Error('HTTP ' + response.status);
       const source = await response.text();
-      // Sanity checks, not cryptographic verification. Only the official URL is used.
-      if (source.length < 1000 || !source.includes('// ==UserScript==') ||
-          !/\/\/\s*@namespace\s+subbycat\.subbysplushies\s*(?:\r?\n|$)/.test(source) ||
-          !source.includes('__SUBBYS_PLUSHIES_ACTIVE__') ||
-          !source.includes('SubbysPlushiesBootstrapDiag')) {
-        throw new Error('Unexpected Essentials source; execution refused.');
-      }
-      // A native copy could have started while the request was pending.
+      return { source, version: versionOf(source) };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  // 'no-cache' asks GitHub every time whether the plugin changed, and downloads it only
+  // if it did. A script manager's @require would keep serving its own saved copy.
+  // Without GitHub, the browser's last downloaded copy still works.
+  async function newest() {
+    try {
+      const result = await download('no-cache');
+      state.method = 'GitHub';
+      return result;
+    } catch (e) {
+      console.warn(TAG, 'GitHub check failed, trying the last downloaded copy:', errorText(e));
+      const result = await download('force-cache');
+      state.method = 'last downloaded copy';
+      return result;
+    }
+  }
+  function execute(source) {
+    const marker = '__SUBBYS_PLUSHIES_LAUNCHER_RAN__';
+    const code = `window.${marker} = true;\n${source}\n//# sourceURL=SubbysPlushies-GitHub.user.js`;
+    delete window[marker];
+    try {
+      const script = document.createElement('script');
+      const nonce = document.querySelector('script[nonce]')?.nonce;
+      if (nonce) script.nonce = nonce;
+      script.dataset.subbysPlushiesLoader = '1';
+      script.textContent = code;
+      (document.head || document.documentElement).appendChild(script);
+      script.remove();
+    } catch (e) {
+      console.warn(TAG, 'Script element refused:', errorText(e));
+    }
+    // Only when the element did not run at all, so the plugin never runs twice.
+    if (!window[marker]) new window.Function(code).call(window);
+    delete window[marker];
+  }
+  async function load() {
+    // A directly installed plugin has already started by now.
+    if (diagnostic().existingPlugin) {
+      state.method = 'existing addon';
+      return;
+    }
+    state.phase = 'downloading';
+    try {
+      const { source, version } = await newest();
+      state.downloadedVersion = version;
       if (diagnostic().existingPlugin) {
-        state.method = 'native @require / existing addon';
-        state.phase = 'addon-starting';
+        state.method = 'existing addon';
         return;
       }
-      state.phase = 'ebc-executing';
-      // EBC itself executes userscripts using new Function in the game context.
-      // Do not retry execution by another method if it throws.
-      const run = new window.Function(source + '\n//# sourceURL=SubbysPlushies-EBC-fallback.js');
-      if (diagnostic().existingPlugin) {
-        state.method = 'native @require / existing addon';
-        state.phase = 'addon-starting';
-        return;
-      }
-      state.fallbackExecuted = true;
-      run.call(window);
       state.phase = 'addon-starting';
+      state.executed = true;
+      execute(source);
       check();
     } catch (e) {
       state.error = errorText(e);
-      state.phase = 'ebc-fallback-failed';
-      console.error(TAG, state.error);
-      // Keep observing for late native startup; no repeated execution.
-    } finally {
-      clearTimeout(timeout);
+      state.phase = 'download-failed';
+      console.error(TAG, "Subby's Plushies could not be loaded:", state.error);
     }
   }
 
@@ -186,17 +215,8 @@
       if (!state.error) state.phase = 'addon-starting';
       return;
     }
-    if (state.fallbackAttempted) return;
-    if (isEBC() && info.pageGlobalsVisible) {
-      if (globalsSince === null) globalsSince = Date.now();
-      state.phase = 'ebc-native-grace';
-      if (Date.now() - globalsSince >= 3000) void recoverEBC();
-    } else {
-      globalsSince = null;
-      state.phase = 'waiting-for-addon';
-    }
   }
-  console.info(TAG, `v${VERSION}: ${isEBC() ? 'Electron-BC' : 'native userscript manager'}`);
+  console.info(TAG, `v${VERSION}: ${isEBC() ? 'Electron-BC' : 'userscript manager'}`);
   timer = setInterval(check, 1000);
-  check();
+  void load();
 })();

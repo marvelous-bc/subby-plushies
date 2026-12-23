@@ -2,8 +2,8 @@
 // @name         Subby's Plushies & Essentials
 // @namespace    subbycat.subbysplushies
 // @author	     Marvelous
-// @version      4.3.1
-// @description  4.3.1 Fishdex: collect 151 fish with PawID; old launchers work again and are asked to update
+// @version      4.3.2
+// @description  4.3.2 Fishdex: collect 151 fish with PawID; old launchers work again and are asked to update
 // @released     2026-12-22
 // @homepageURL   https://github.com/marvelous-bc/subby-plushies
 // @supportURL    https://github.com/marvelous-bc/subby-plushies/issues
@@ -34,7 +34,9 @@
 // ==/UserScript==
 function SubbysPlushiesPageMain() {
     "use strict";
-    const VERSION = "4.3.1";
+    const VERSION = "4.3.2";
+    // Only readable here, while starting: it names the launcher that ran this file.
+    const STARTED_BY = String(new Error().stack || "");
     try {
         document.documentElement?.setAttribute("data-subbys-plushies-runtime", "main-world-active");
         document.documentElement?.setAttribute("data-subbys-plushies-version", VERSION);
@@ -11798,21 +11800,35 @@ function SubbysPlushiesPageMain() {
     // next line they refuse to load anything, so their users would never see the notice
     // below. It is outside the userscript header, so script managers ignore it. Keep it.
     // @name BC - Subby's Plushies
-    // v4.3.1: tell players with an outdated launcher where to get the current one.
-    const LAUNCHER_CURRENT = "2.4.5";
+    // Tell players with an outdated launcher where to get the current one.
+    const LAUNCHER_CURRENT = "2.5.0";
     const LAUNCHER_URL = "https://github.com/marvelous-bc/subby-plushies/raw/refs/heads/main/SubbysPlushies-Launcher.user.js";
-    const LAUNCHER_OLD_NAME = "BC - Subby's Plushies + Wardrobe (Release Launcher)";
     const LAUNCHER_SNOOZE_KEY = "SubbysPlushies:LauncherNoticeLater";
-    // "replace": only the old 1.0.x launcher. "remove": the old one still runs next to the
-    // current one. "update": an earlier 2.x launcher. "": up to date, or no launcher at all.
+    // Launchers published under another name. Installing the current one does not replace
+    // them, so players have to delete them. Returns that name, or "".
+    function oldLauncherName() {
+        if (window.__SUBBYS_PLUSHIES_RELEASE_LIVE_LOADER__) return "BC - Subby's Plushies + Wardrobe (Release Launcher)";
+        if (window.__SUBBYS_PLUSHIES_LIVE_LOADER__) return "BC - Subby's Plushies (Always Latest Launcher)";
+        // 2.3.8 and 2.4.0.x
+        if (!window.__SUBBYS_PLUSHIES_CLEANUP_LAUNCHER__ && launcherVersion()) return "Subby's Plushies & Essentials Launcher";
+        // 2.0 to 2.3 leave no other trace than the name or address they start this file under.
+        return /SubbysPlushies-(?:\d[\w.-]*|cached|latest)\.user\.js|cdn\.jsdelivr\.net\/gh\/marvelous-bc\/subby-plushies@main\/SubbysPlushies\.user\.js\?v=/.test(STARTED_BY)
+            ? "BC - Subby's Plushies Launcher" : "";
+    }
+    function launcherVersion() {
+        try {
+            const info = window.SubbysPlushiesLauncherDiag?.();
+            const version = String(info?.launcherVersion || info?.launcher || "");
+            return /^\d+(\.\d+)+$/.test(version) ? version : "";
+        } catch (_) { return ""; }
+    }
+    // "replace": only a launcher with an old name. "remove": it still runs next to the
+    // current one. "update": an earlier version of the current one. "": nothing to do.
     function launcherProblem() {
-        const old = !!window.__SUBBYS_PLUSHIES_RELEASE_LIVE_LOADER__;
         const current = !!window.__SUBBYS_PLUSHIES_CLEANUP_LAUNCHER__;
-        if (old) return current ? "remove" : "replace";
-        if (!current) return "";
-        let version = "";
-        try { version = String(window.SubbysPlushiesLauncherDiag?.()?.launcherVersion || ""); } catch (_) {}
-        return /^\d+(\.\d+)+$/.test(version) && compareVersions(version, LAUNCHER_CURRENT) < 0 ? "update" : "";
+        if (oldLauncherName()) return current ? "remove" : "replace";
+        const version = current ? launcherVersion() : "";
+        return version && compareVersions(version, LAUNCHER_CURRENT) < 0 ? "update" : "";
     }
     function showLauncherNotice() {
         const problem = launcherProblem();
@@ -11832,7 +11848,7 @@ function SubbysPlushiesPageMain() {
         Object.assign(title.style, { display: "block", fontSize: "16px", marginBottom: "6px" });
         const steps = document.createElement("ol");
         Object.assign(steps.style, { margin: "0 0 12px", paddingLeft: "21px" });
-        const remove = `In your userscript manager, delete the old one: "${LAUNCHER_OLD_NAME}".`;
+        const remove = `In your userscript manager, delete the old one: "${oldLauncherName()}".`;
         for (const line of [
             ...(problem === "remove" ? [] : ["Press the button below and confirm the install."]),
             ...(problem === "update" ? [] : [remove]),
@@ -35149,7 +35165,7 @@ function SubbysPlushiesPageMain() {
 (() => {
     "use strict";
     const BOOT_TAG = "[Subby's Plushies bootstrap]";
-    const VERSION = "4.3.1";
+    const VERSION = "4.3.2";
     const RUNTIME_ATTR = "data-subbys-plushies-runtime";
     const VERSION_ATTR = "data-subbys-plushies-version";
     function pageGlobalsVisible() {
