@@ -2,7 +2,7 @@
 // @name         BC - Subby's Plushies + Wardrobe (Release Launcher)
 // @namespace    subbycat.subbysplushies.release-live-loader
 // @author       Marvelous
-// @version      1.0.1
+// @version      3.0.2
 // @description  Loads the latest public Subby's Plushies + Wardrobe from GitHub on every BC page load; no SHA-256 maintenance needed.
 // @homepageURL  https://github.com/marvelous-bc/subby-plushies
 // @supportURL   https://github.com/marvelous-bc/subby-plushies/issues
@@ -40,7 +40,7 @@
     // script should be enabled in the userscript manager: this launcher.
     if (window[LOADER_KEY]) return;
     const status = {
-        loaderVersion: "1.0.1",
+        loaderVersion: "1.0.2",
         phase: "starting",
         version: null,
         transport: "fetch",
@@ -68,7 +68,8 @@
         if (typeof code !== "string" || code.length < 30000) {
             throw new Error("Response is too short to be the complete plushie plugin.");
         }
-        if (!/\/\/\s*@name\s+BC - Subby's Plushies(?:\s|$)/m.test(code) ||
+        // Accepts the current name ("Subby's Plushies & Essentials") and the old "BC - " one.
+        if (!/\/\/\s*@name\s+(?:BC - )?Subby's Plushies(?:\s|$)/m.test(code) ||
             !/function\s+SubbysPlushiesPageMain\s*\(/.test(code)) {
             throw new Error("GitHub returned an unexpected file, not Subby's Plushies.");
         }
