@@ -3,6 +3,10 @@
   "released": "2026-12-22",
   "name": "Subby's Plushies & Essentials",
   "changes": [
-    "Fishdex incorportion. Updates no longer require different version.son/sha256"
-  ]
+    "Fishdex: collect 151 fish with PawID.",
+    "Restore compatibility with older launchers and prompt users to update outdated launchers."
+  ],
+  "downloadUrl": "https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies.user.js",
+  "notes": "Fishdex: collect 151 fish with PawID; older launchers work again and users are prompted to update.",
+  "sha256": "3d7dd5fafc998d273875d2c5ce8e69b4b73d8f3f6b5a6322e65d0c535a207057"
 }
