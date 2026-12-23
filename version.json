@@ -8,6 +8,6 @@
     "Players on any older launcher are asked to update it."
   ],
   "downloadUrl": "https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies.user.js",
-  "notes": "Fishdex: collect 151 fish with PawID. If you use a launcher, update it too.",
+  "notes": "To update, open this link, confirm the launcher update and reload the game with F5: https://github.com/marvelous-bc/subby-plushies/raw/refs/heads/main/SubbysPlushies-Launcher.user.js",
   "sha256": "fdd61b4331d48f6c901b9878df9cc41afd76a3819fb012b28168aa146fe6142f"
 }
