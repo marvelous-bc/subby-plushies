@@ -1,11 +1,8 @@
 {
-  "version": "4.1.0",
-  "released": "2026-12-17",
+  "version": "4.3.1",
+  "released": "2026-12-22",
   "name": "Subby's Plushies & Essentials",
   "changes": [
-    "One performance arbiter coordinates optional FPS and addon-local workload pressure, manual modes and safe mode.",
-    "Shared cosmetic frame coordinator and scoped lifecycle ownership for migrated work.",
-    "Managed automatic sampling, chat/overlay/redraw tasks and room-scoped retry cleanup.",
-    "Compatible settings and diagnostic API, shared budget opt-out; live R134/R135 verification pending."
+    "Fishdex incorportion. Updates no longer require different version.son/sha256"
   ]
 }
