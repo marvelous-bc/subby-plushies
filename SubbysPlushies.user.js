@@ -2,8 +2,8 @@
 // @name         Subby's Plushies & Essentials
 // @namespace    subbycat.subbysplushies
 // @author	     Marvelous
-// @version      4.3.2
-// @description  4.3.2 Fishdex: collect 151 fish with PawID; old launchers work again and are asked to update
+// @version      4.3.3
+// @description  4.3.3 Fishdex: collect 151 fish with PawID; players on old launchers are told how to update
 // @released     2026-12-22
 // @homepageURL   https://github.com/marvelous-bc/subby-plushies
 // @supportURL    https://github.com/marvelous-bc/subby-plushies/issues
@@ -34,7 +34,7 @@
 // ==/UserScript==
 function SubbysPlushiesPageMain() {
     "use strict";
-    const VERSION = "4.3.2";
+    const VERSION = "4.3.3";
     // Only readable here, while starting: it names the launcher that ran this file.
     const STARTED_BY = String(new Error().stack || "");
     try {
@@ -2452,10 +2452,12 @@ function SubbysPlushiesPageMain() {
     quietPerfExpose();
     console.log(`[Subby v${VERSION}] Userscript injected.`);
     const REPOSITORY_RAW_ROOT = "https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main";
-    const DATA_INDEX_URL = `${REPOSITORY_RAW_ROOT}/data/index.json`;
+    // Versions before 4.3.3 read data/index.json. That index now points to copies in
+    // data/legacy/ which also tell those players to update their launcher.
+    const DATA_INDEX_URL = `${REPOSITORY_RAW_ROOT}/data/v2/index.json`;
     const GIT_DATA_SCHEMA_VERSION = 1;
-    const GIT_DATA_CACHE_KEY = "SubbysPlushies:main:git-data-cache:v1";
-    const GIT_DATA_LAST_CHECK_KEY = "SubbysPlushies:main:git-data-last-check:v1";
+    const GIT_DATA_CACHE_KEY = "SubbysPlushies:main:git-data-cache:v2";
+    const GIT_DATA_LAST_CHECK_KEY = "SubbysPlushies:main:git-data-last-check:v2";
     const GIT_DATA_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;
     const GIT_DATA_FILES = Object.freeze([
         "lore.json",
@@ -7662,6 +7664,10 @@ function SubbysPlushiesPageMain() {
                 essentialsProgression: stored.essentialsProgression && typeof stored.essentialsProgression === "object" && !Array.isArray(stored.essentialsProgression)
                     ? stored.essentialsProgression : {},
             };
+            // Update notices that versions before 4.3.3 showed as an achievement.
+            for (const id of Object.keys(statsState.achievements)) {
+                if (id.startsWith("launcher_update_")) delete statsState.achievements[id];
+            }
         }
         statsState.battles = getBattleStatsStore();
         return statsState;
@@ -11570,6 +11576,10 @@ function SubbysPlushiesPageMain() {
         }
     }
     function loadCachedGitData() {
+        // The old cache can hold the update notice from data/legacy/.
+        for (const key of ["SubbysPlushies:main:git-data-cache:v1", "SubbysPlushies:main:git-data-last-check:v1"]) {
+            try { window.localStorage?.removeItem(key); } catch (_) {}
+        }
         const cache = readGitDataCache();
         if (!cache || !gitDataPlainObject(cache.files)) return false;
         const loaded = [];
@@ -11887,13 +11897,19 @@ function SubbysPlushiesPageMain() {
         let previous = 0;
         try { previous = Number(window.localStorage?.getItem(UPDATE_CHECK_STORAGE_KEY)) || 0; } catch (_) {}
         if (Date.now() - previous < UPDATE_CHECK_INTERVAL_MS) return;
-        window.setTimeout(() => {
+        // The message goes into the chat, so wait for a room. A check at the login screen
+        // would count as done for the day without anybody seeing the result.
+        const timer = window.setInterval(() => {
+            if (!document.getElementById("TextAreaChatLog")) return;
+            window.clearInterval(timer);
             if (getFeatureSettings().autoUpdateChecks) void checkForUpdates({ silent: true });
         }, 5000);
     }
     async function openLatestUpdatePage() {
         const info = lastUpdateInfo?.ok ? lastUpdateInfo : await checkForUpdates({ silent: false });
-        const url = normalizeReleaseUrl(info?.downloadUrl);
+        // version.json points to the launcher, which is not what a direct install needs.
+        const direct = !window.__SUBBYS_PLUSHIES_CLEANUP_LAUNCHER__ && !oldLauncherName();
+        const url = direct ? `${REPOSITORY_RAW_ROOT}/SubbysPlushies.user.js` : normalizeReleaseUrl(info?.downloadUrl);
         try {
             window.open(url, "_blank", "noopener,noreferrer");
             return url;
@@ -35165,7 +35181,7 @@ function SubbysPlushiesPageMain() {
 (() => {
     "use strict";
     const BOOT_TAG = "[Subby's Plushies bootstrap]";
-    const VERSION = "4.3.2";
+    const VERSION = "4.3.3";
     const RUNTIME_ATTR = "data-subbys-plushies-runtime";
     const VERSION_ATTR = "data-subbys-plushies-version";
     function pageGlobalsVisible() {

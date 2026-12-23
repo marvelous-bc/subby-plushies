@@ -12,7 +12,7 @@
       "schemaVersion": 1
     },
     "speech.json": {
-      "path": "data/speech.json",
+      "path": "data/legacy/speech.json",
       "schemaVersion": 1
     },
     "moods.json": {
@@ -20,7 +20,7 @@
       "schemaVersion": 1
     },
     "achievements.json": {
-      "path": "data/achievements.json",
+      "path": "data/legacy/achievements.json",
       "schemaVersion": 1
     },
     "battle.json": {

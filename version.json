@@ -1,13 +1,12 @@
 {
-  "version": "4.3.2",
+  "version": "4.3.3",
   "released": "2026-12-22",
   "name": "Subby's Plushies & Essentials",
   "changes": [
     "Fishdex: collect 151 fish with PawID.",
-    "Launcher 2.5.0 gets the newest version on every page load.",
-    "Players on any older launcher are asked to update it."
+    "Players on older launchers are told in the game how to update."
   ],
-  "downloadUrl": "https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies.user.js",
-  "notes": "To update, open this link, confirm the launcher update and reload the game with F5: https://github.com/marvelous-bc/subby-plushies/raw/refs/heads/main/SubbysPlushies-Launcher.user.js",
-  "sha256": "fdd61b4331d48f6c901b9878df9cc41afd76a3819fb012b28168aa146fe6142f"
+  "downloadUrl": "https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies-Launcher.user.js",
+  "notes": "Type /plushieupdateopen, confirm the launcher update, then press F5. Or open this link: https://github.com/marvelous-bc/subby-plushies/raw/refs/heads/main/SubbysPlushies-Launcher.user.js",
+  "sha256": "e29eb9ec3b1304c0b801444f8cdfdbc8ee850839dce1f83e3b1e1ed5998d9091"
 }
