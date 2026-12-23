@@ -2,9 +2,9 @@
 // @name         Subby's Plushies & Essentials
 // @namespace    subbycat.subbysplushies
 // @author	     Marvelous
-// @version      4.1.3
-// @description  4.1.3 Native BC custom-item crafting for plushies
-// @released     2026-12-19
+// @version      4.3.0
+// @description  4.3.0 Fishdex: collect 151 fish with PawID, from Common to Celestial
+// @released     2026-12-22
 // @homepageURL   https://github.com/marvelous-bc/subby-plushies
 // @supportURL    https://github.com/marvelous-bc/subby-plushies/issues
 // @updateURL     https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies.user.js
@@ -34,7 +34,7 @@
 // ==/UserScript==
 function SubbysPlushiesPageMain() {
     "use strict";
-    const VERSION = "4.1.3";
+    const VERSION = "4.3.0";
     try {
         document.documentElement?.setAttribute("data-subbys-plushies-runtime", "main-world-active");
         document.documentElement?.setAttribute("data-subbys-plushies-version", VERSION);
@@ -3589,6 +3589,7 @@ function SubbysPlushiesPageMain() {
                 Object.freeze({ command: "/plushiesettings", description: "Open Settings → General." }),
                 Object.freeze({ command: "/plushielayout", description: "Open Settings → Layout customization." }),
                 Object.freeze({ command: "/plushieplushies", description: "Open Progress → Plushies with relationships, favorites, emotes, and saved poses." }),
+                Object.freeze({ command: "/plushiefishdex", description: "Open Progress → Fishdex: collect 151 fish with PawID. /fishdex does the same." }),
                 Object.freeze({ command: "/plushiehistory", description: "Open Progress → Battle History." }),
                 Object.freeze({ command: "/plushieitems", description: "Browse BC custom-items JSON, replace crafted-item slots, and export a new customitems.json with backups." }),
                 Object.freeze({ command: "/plushiebackup", description: "Open Progress → Backup / Restore." }),
@@ -10047,7 +10048,7 @@ function SubbysPlushiesPageMain() {
     // RAF/DOM work is separate and is intentionally not claimed here.
     const nativePresenceDrawMetrics={calls:0,sampled:0,skipped:0,hiddenSkips:0,
         rosterRefreshes:0,idleSamples:0,activeSamples:0,profiledSamples:0,totalMs:0,downstreamMs:0,hookMs:0,
-        maxDownstreamMs:0,maxHookMs:0,queuedOverlays:0,overlayErrors:0};
+        maxDownstreamMs:0,maxHookMs:0,queuedOverlays:0};
     let nativePresenceRosterExpires = 0;
     let nativePresenceRosterSource = null;
     const nativePresenceRoomMembers = new Set();
@@ -10068,18 +10069,24 @@ function SubbysPlushiesPageMain() {
         }
         return nativePresenceRoomMembers.has(member);
     }
-    function nativePresenceDrawPreparation(args) {
+    function installNativeAddonPresenceOverlayHook({ scheduleRetry = true } = {}) {
+        if (nativePresenceChatRoomRunHooked) return true;
+        if (typeof window.DrawCharacter !== "function") {
+            if (scheduleRetry) scheduleNativeAddonPresenceOverlayRetry("DrawCharacter unavailable");
+            return false;
+        }
+        const hooked = installHook("DrawCharacter", 10000, (args, next) => {
             // ModSDK invokes this on every character every frame. Sampling
             // placement at 10 Hz is plenty for hover badges and saves all the
             // room-roster lookups, maps and allocations on intermediate frames.
             nativePresenceDrawMetrics.calls++;
-            if(window.CurrentScreen!=='ChatRoom')return null;
-            if(document.hidden){nativePresenceDrawMetrics.hiddenSkips++;return null;}
+            if(window.CurrentScreen!=='ChatRoom')return next(args);
+            if(document.hidden){nativePresenceDrawMetrics.hiddenSkips++;return next(args);}
             const options = args[4];
             const destination = options?.destCanvas ?? args[5];
-            if (options?.drawAvatar === false || (destination && destination !== window.MainCanvas)) return null;
+            if (options?.drawAvatar === false || (destination && destination !== window.MainCanvas)) return next(args);
             const candidate=args?.[0];
-            if(!candidate||typeof candidate!=='object')return null;
+            if(!candidate||typeof candidate!=='object')return next(args);
             const now=Date.now();
             // BC still renders normally: only our non-essential placement
             // sampling is slightly less frequent in the existing Low CPU mode.
@@ -10088,7 +10095,7 @@ function SubbysPlushiesPageMain() {
             const sinceSample=now-(nativePresenceDrawSampleAt.get(candidate)||0);
             if(sinceSample<baseGap){
                 if(baseGap!==100)gameSpeedMetrics.adaptiveDrawSkips++;
-                nativePresenceDrawMetrics.skipped++;return null;
+                nativePresenceDrawMetrics.skipped++;return next(args);
             }
             const memberId=Number(candidate.MemberNumber),localCandidate=candidate===window.Player||
                 (Number.isFinite(memberId)&&memberId===Number(window.Player?.MemberNumber));
@@ -10102,7 +10109,7 @@ function SubbysPlushiesPageMain() {
             if(sinceSample<sampleGap){
                 if (sampleGap !== 100) gameSpeedMetrics.adaptiveDrawSkips++;
                 nativePresenceDrawMetrics.skipped++;
-                return null;
+                return next(args);
             }
             nativePresenceDrawSampleAt.set(candidate,now);
             nativePresenceDrawMetrics.sampled++;
@@ -10128,75 +10135,55 @@ function SubbysPlushiesPageMain() {
                     }
                 }
             }
-            return {C, placement, profileDraw, sampledStart};
-    }
-    function nativePresenceReportOverlayError(e) {
-        nativePresenceDrawMetrics.overlayErrors++;
-        if (nativePresenceDrawMetrics.overlayErrors === 1)
-            warn("Optional presence drawing failed; native drawing will continue:", e);
-    }
-    function installNativeAddonPresenceOverlayHook({ scheduleRetry = true } = {}) {
-        if (nativePresenceChatRoomRunHooked) return true;
-        if (typeof window.DrawCharacter !== "function") {
-            if (scheduleRetry) scheduleNativeAddonPresenceOverlayRetry("DrawCharacter unavailable");
-            return false;
-        }
-        const hooked = installHook("DrawCharacter", 10000, (args, next) => {
-            let prepared;
-            try { prepared = nativePresenceDrawPreparation(args); }
-            catch (e) { nativePresenceReportOverlayError(e); }
-            if (!prepared) return next(args);
-            const {C, placement, profileDraw, sampledStart} = prepared;
+            // Measure downstream drawing separately from our hook. The
+            // previous totalMs mistakenly appeared to measure addon CPU.
             const downstreamStart = profileDraw?performance.now():0;
-            // Never catch or retry native/downstream errors as addon failures.
             const result = next(args);
             const downstreamEnd = profileDraw?performance.now():0;
-            try {
-                if (placement) {
-                    rememberVisibleOverlayPlacement(C, placement);
-                    const key = nativePresenceBadgeKey(C);
-                    const member = Number(C.MemberNumber);
-                    const local = C === window.Player || member === Number(window.Player?.MemberNumber);
-                    const activeRestraintOverlay = !!petSuitRenderStates.get(petSuitOverlayKey(C))?.active;
-                    const lastProbe = nativePresenceEffectProbeTimes.get(key) || 0;
-                    let newlyRestrained = false;
-                    if (!activeRestraintOverlay && placement.at - lastProbe >= 1500) {
-                        nativePresenceEffectProbeTimes.set(key, placement.at);
-                        newlyRestrained = !!characterPetSuitItem(C) && isOurs(getHandheldItem(C));
-                    }
-                    if(nativePresenceHoverPointer&&placement.at-nativePresenceHoverSampleAt>=100){
-                        nativePresenceHoverSampleAt=placement.at;
-                        scheduleNativePresenceBadgeHoverRefresh();
-                    }
-                    const needsOverlay = activeRestraintOverlay || newlyRestrained ||
-                        (Number.isFinite(member) && remotePlushEmotes.has(member)) ||
-                        (local && (speechBubbleElement?.isConnected || plushStatusIconElement?.isConnected));
-                    const last = nativePresenceCaptureTimes.get(key) || 0;
-                    if (needsOverlay && (placement.at - last >= 100 || !last)) {
-                        nativePresenceCaptureTimes.set(key, placement.at);
-                        if (queueNativePresenceOverlayWork(C, placement)) nativePresenceDrawMetrics.queuedOverlays++;
-                    }
-                    lastNativePresenceOverlayContext = {
-                        member: Number(C.MemberNumber) || null,
-                        x: placement.x,
-                        y: placement.y,
-                        zoom: placement.zoom,
-                        source: placement.source,
-                        at: placement.at,
-                    };
+            if (placement) {
+                rememberVisibleOverlayPlacement(C, placement);
+                const key = nativePresenceBadgeKey(C);
+                const member = Number(C.MemberNumber);
+                const local = C === window.Player || member === Number(window.Player?.MemberNumber);
+                const activeRestraintOverlay = !!petSuitRenderStates.get(petSuitOverlayKey(C))?.active;
+                const lastProbe = nativePresenceEffectProbeTimes.get(key) || 0;
+                let newlyRestrained = false;
+                if (!activeRestraintOverlay && placement.at - lastProbe >= 1500) {
+                    nativePresenceEffectProbeTimes.set(key, placement.at);
+                    newlyRestrained = !!characterPetSuitItem(C) && isOurs(getHandheldItem(C));
                 }
-                if(profileDraw){
-                    nativePresenceDrawMetrics.profiledSamples++;
-                    const hookEnd=performance.now();
-                    const downstreamCost=Math.max(0,downstreamEnd-downstreamStart);
-                    const ownCost=Math.max(0,(downstreamStart-sampledStart)+(hookEnd-downstreamEnd));
-                    nativePresenceDrawMetrics.downstreamMs+=downstreamCost;
-                    nativePresenceDrawMetrics.hookMs+=ownCost;
-                    nativePresenceDrawMetrics.maxDownstreamMs=Math.max(nativePresenceDrawMetrics.maxDownstreamMs,downstreamCost);
-                    nativePresenceDrawMetrics.maxHookMs=Math.max(nativePresenceDrawMetrics.maxHookMs,ownCost);
-                    nativePresenceDrawMetrics.totalMs+=hookEnd-sampledStart;
+                if(nativePresenceHoverPointer&&placement.at-nativePresenceHoverSampleAt>=100){
+                    nativePresenceHoverSampleAt=placement.at;
+                    scheduleNativePresenceBadgeHoverRefresh();
                 }
-            } catch (e) { nativePresenceReportOverlayError(e); }
+                const needsOverlay = activeRestraintOverlay || newlyRestrained ||
+                    (Number.isFinite(member) && remotePlushEmotes.has(member)) ||
+                    (local && (speechBubbleElement?.isConnected || plushStatusIconElement?.isConnected));
+                const last = nativePresenceCaptureTimes.get(key) || 0;
+                if (needsOverlay && (placement.at - last >= 100 || !last)) {
+                    nativePresenceCaptureTimes.set(key, placement.at);
+                    if (queueNativePresenceOverlayWork(C, placement)) nativePresenceDrawMetrics.queuedOverlays++;
+                }
+                lastNativePresenceOverlayContext = {
+                    member: Number(C.MemberNumber) || null,
+                    x: placement.x,
+                    y: placement.y,
+                    zoom: placement.zoom,
+                    source: placement.source,
+                    at: placement.at,
+                };
+            }
+            if(profileDraw){
+                nativePresenceDrawMetrics.profiledSamples++;
+                const hookEnd=performance.now();
+                const downstreamCost=Math.max(0,downstreamEnd-downstreamStart);
+                const ownCost=Math.max(0,(downstreamStart-sampledStart)+(hookEnd-downstreamEnd));
+                nativePresenceDrawMetrics.downstreamMs+=downstreamCost;
+                nativePresenceDrawMetrics.hookMs+=ownCost;
+                nativePresenceDrawMetrics.maxDownstreamMs=Math.max(nativePresenceDrawMetrics.maxDownstreamMs,downstreamCost);
+                nativePresenceDrawMetrics.maxHookMs=Math.max(nativePresenceDrawMetrics.maxHookMs,ownCost);
+                nativePresenceDrawMetrics.totalMs+=hookEnd-sampledStart;
+            }
             return result;
         });
         nativePresenceChatRoomRunHooked = hooked;
@@ -12997,14 +12984,10 @@ function SubbysPlushiesPageMain() {
         const option = canonicalWirePlushOption(getItemPlushOption(item));
         return validPlushOption(option) ? (PLUSH_NAMES[option] || "Plushie") : "Plushie";
     }
-    function craftedPlushName(item) {
-        if (!isOurs(item) || typeof item.Craft?.Name !== 'string') return '';
-        return item.Craft.Name.replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 100);
-    }
     function dragTargetLabel(groupName = getDragTargetGroup()) {
         const item = getInventoryItem(window.Player, groupName);
         const slot = groupName === ADDON_GROUP ? "Body (Ceiling Rope slot)" : "Handheld";
-        return isOurs(item) ? `${slot} — ${craftedPlushName(item) || plushNameForItem(item)}` : `${slot} — not equipped`;
+        return isOurs(item) ? `${slot} — ${plushNameForItem(item)}` : `${slot} — not equipped`;
     }
     function getDragTargetGroup() {
         if (!dragTargetGroupState) {
@@ -15872,6 +15855,7 @@ function SubbysPlushiesPageMain() {
         {name:'Minimize floating windows',group:'Appearance & layout',summary:'Collapse Essentials and Time Machine to movable icons.',tab:'settings',sub:'layout',section:'Floating Window Minimize',tags:'floating icon hide'},
         {name:'Stats & levels',group:'Progress & help',summary:'Review your activities, achievements and level.',tab:'progress',sub:'stats',tags:'level xp progress'},
         {name:'Achievements',group:'Progress & help',summary:'See unlocked achievements and milestone progress.',tab:'progress',sub:'achievements',tags:'badges rewards goals'},
+        {name:'Fishdex',group:'Progress & help',summary:'Browse all 151 fish and see what you and people in the room caught with PawID.',tab:'progress',sub:'fishdex',tags:'fish fishies rare catches collection pawid supabase'},
         {name:'Battle history',group:'Progress & help',summary:'Review completed plushie battles.',tab:'progress',sub:'battlehistory',tags:'results wins losses'},
         {name:'Export & restore backup',group:'Progress & help',summary:'Save or restore your local Essentials data.',tab:'progress',sub:'backup',tags:'import export transfer json'},
         {name:'Commands & shortcuts',group:'Progress & help',summary:'Search every Essentials slash command, alias and argument format.',tab:'commands',tags:'help slash reference search'},
@@ -17481,6 +17465,367 @@ function SubbysPlushiesPageMain() {
         }
         container.appendChild(section);
     }
+    // v4.3.0: Fishdex. PawID copies catches to Supabase; this page only reads them.
+    // One request when the page is opened or refreshed. Nothing runs in the background.
+    const FISHDEX_URL = "https://hxarpryfbcxknwmdyoil.supabase.co/functions/v1/pawid-fishdex";
+    const FISHDEX_CACHE_KEY = "SubbysPlushies:Fishdex:";
+    const FISHDEX_PAWID = 264370;
+    const FISHDEX_FRESH_MS = 60_000;
+    // Same species, order and weights as PawID's fishdex-species.mjs: change both together.
+    // weight: chance of each single species per catch, out of the total of all weights.
+    // [id number, name, shape, body, belly/fins, accent]. The Fishdex number is the position.
+    const FISHDEX_TIERS = Object.freeze([
+        { name: "Common", weight: 2186, color: "#cfc8d6", fish: [
+            [31,"Pawprint Minnow","slim","#c9b79c","#8d7355","#fff4e0"],[32,"Button Guppy","round","#e8a66b","#c97b4a","#fff0dc"],
+            [33,"Biscuit Carp","fish","#d9b07a","#a97b45","#f6dcae"],[34,"Puddle Goby","round","#8fa9b8","#66808f","#dcebf2"],
+            [35,"Mitten Crab","crab","#d97b6c","#b65648","#ffd3c8"],[36,"Dozy Dab","ray","#b8a88f","#8f7f66","#e6dcc8"],
+            [37,"Pebble Perch","fish","#a5a7ad","#777a84","#dfe1e6"],[38,"Whiskered Loach","eel","#a88a5c","#7a6240","#e3cfa6"],
+            [39,"Copper Chub","fish","#c77d4c","#96562e","#f3c39e"],[40,"Nibble Shrimp","shrimp","#f0a898","#d47f70","#ffe0d8"],
+            [41,"Teacup Snail","snail","#e9dcc9","#b58fa5","#fff7ec"],[42,"Mossy Tench","fish","#7d9660","#5a7043","#c9dca8"],
+            [43,"Ribbon Eel","eel","#5d93c9","#e6cf5a","#bfe0ff"],[44,"Butterscotch Bream","fish","#e6b04c","#b98328","#ffe5a8"],
+            [45,"Sleepy Sole","ray","#a69a86","#7c7262","#d9cfbd"],[46,"Pickle Pike","slim","#86a84a","#5f7d30","#d5e8a0"],
+            [47,"Marshmallow Puffer","puffer","#fbeef2","#f2c4d2","#ffffff"],[48,"Speckled Dace","slim","#b6bfa8","#8a957b","#e9efdc"],
+            [49,"Toffee Tetra","slim","#b87545","#8a5230","#f0c090"],[50,"Sandy Flounder","ray","#dcc595","#b59c6b","#f6e9c8"],
+            [51,"Fluffy Anchovy","slim","#a9bccb","#7f95a6","#eef6fb"],[52,"Blueberry Barb","fish","#6478c4","#48589b","#c2ccf7"],
+            [53,"Jellybean Jelly","jelly","#f29ac0","#e06fa1","#ffe0ee"],[54,"Pocket Turtle","turtle","#7fae6b","#8a6b48","#cfe8b8"],
+            [55,"Cocoa Catfish","cat","#7b5644","#583b2d","#d3ac95"],[56,"Clover Crayfish","shrimp","#6fae78","#4d8556","#cdeccf"],
+            [57,"Dewdrop Danio","slim","#9fd8dc","#6fb1b6","#effdff"],[58,"Peachy Pollock","fish","#f7b995","#e08f65","#ffe8d8"],
+            [59,"Tangerine Tang","angel","#f58f3b","#d56c1c","#ffd7a6"],[60,"Scruffy Sculpin","fish","#94806c","#6b5a49","#cdbca8"],
+            [61,"Cinnamon Smelt","slim","#b5653c","#864626","#edb693"],[62,"Bubblegum Blenny","eel","#f58fb8","#d5648f","#ffd9e8"],
+            [63,"Plum Platy","round","#8d5a8f","#683e6b","#d9b0da"],[64,"Muddy Paw Mullet","fish","#85705a","#5e4d3b","#c4b098"],
+            [65,"Custard Cod","fish","#f3dc8c","#d2b458","#fff7d0"],[66,"Yawning Herring","slim","#93a8bd","#6a8096","#dbe8f3"],
+            [67,"Coral Hopper","shrimp","#f47c6a","#cf5748","#ffcdc4"],[68,"Kitten Krill","shrimp","#f3c3b2","#dc9a86","#fff0ea"],
+            [69,"Lemon Darter","slim","#f2e25c","#cdb932","#fffbc8"],[70,"Waffle Whiting","fish","#dda45a","#b57a34","#f9d9a4"],
+            [71,"Raindrop Roach","fish","#8db4cf","#648da9","#d9edf9"],[72,"Purrple Urchin","puffer","#7d5bab","#5a3d84","#d0b8f0"],
+            [73,"Cozy Cockle","snail","#e2b7a2","#c38a70","#ffe9de"],[74,"Velcro Starfish","star","#e8956a","#c26d43","#ffd9c2"],
+            [75,"Pancake Ray","ray","#e5bb74","#bd8f48","#fff0cc"],[76,"Snuggle Snapper","fish","#e36f6f","#bb4c4c","#ffc9c9"],
+            [77,"Ginger Tabbyfish","cat","#ee9447","#c96b22","#ffd8ae"],[78,"Tuxedo Sprat","cat","#5d5974","#f4f2f7","#ffffff"],
+            [79,"Popcorn Shrimp","shrimp","#f6e2a4","#dcb858","#fffbe6"],[80,"Bell Collar Guppy","betta","#9db7d8","#d9534f","#ffd95a"]] },
+        { name: "Uncommon", weight: 800, color: "#8fe3ab", fish: [
+            [81,"Calico Koi","fish","#fbf3e8","#e98a3d","#4a3b3b"],[82,"Lace Angelfish","angel","#f7eff5","#cdb7ca","#ffffff"],
+            [83,"Pastel Parrotfish","fish","#a4e0cf","#f7b2cf","#fff3b5"],[84,"Sugarplum Seahorse","seahorse","#b764a8","#f0b4e2","#ffe6fa"],
+            [85,"Thistle Triggerfish","angel","#8b78b8","#c0d38c","#efe6ff"],[86,"Mochi Puffer","puffer","#e9f5e1","#a8d6a0","#ffffff"],
+            [87,"Lighthouse Lampfish","lantern","#d95f58","#f7efe6","#ffe867"],[88,"Inkwell Octopus","octopus","#3c4a7d","#27325c","#a9b9f2"],
+            [89,"Siamese Fighter","betta","#efe3d0","#6a4b3c","#8fd0ff"],[90,"Velveteen Ray","ray","#8e3b5e","#b9668a","#f3b8d0"],
+            [91,"Candle Jelly","jelly","#ffcf8a","#f2994a","#fff6d6"],[92,"Honeycomb Boxfish","puffer","#f0b830","#a8711a","#fff0b0"],
+            [93,"Cobalt Crab","crab","#3f6fd8","#2b4fa3","#b9ceff"],[94,"Nutmeg Nautilus","snail","#d8a27a","#9a5a3c","#ffeeda"],
+            [95,"Satin Swordtail","betta","#e65e78","#b83c58","#ffd0da"],[96,"Foxglove Flounder","ray","#c48ad0","#97609f","#f3d8f8"],
+            [97,"Buttercup Butterflyfish","angel","#ffdf4f","#3f3a4c","#ffffff"],[98,"Paisley Perch","fish","#4fa39a","#e0a34e","#fce8b8"],
+            [99,"Stormy Sturgeon","shark","#5e6f80","#8fa3b5","#d7e3ee"],[100,"Kitty Shark","shark","#a7b3c4","#f2a7bd","#ffffff"],
+            [101,"Rosewater Rasbora","slim","#f2a0a8","#d9707c","#ffe5e8"],[102,"Fern Seadragon","seahorse","#5fa35c","#a9d977","#ecffc8"],
+            [103,"Pocket Whale","whale","#6aa5cf","#4a7fa6","#e4f4ff"],[104,"Glowworm Goby","lantern","#4f7a5b","#80b083","#d9ff7a"],
+            [105,"Maple Mackerel","slim","#c9552e","#8f3518","#ffbf8f"],[106,"Peppermint Prawn","shrimp","#fdf4f4","#e2475a","#ff9aa8"],
+            [107,"Midnight Moray","eel","#26305a","#5166b5","#a9b8ff"],[108,"Cherry Axolotl","axolotl","#f0647c","#c23350","#ffd2da"],
+            [109,"Drizzle Dolphinfish","fish","#3fb0b0","#f0d64a","#d8fff5"],[110,"Tinker Turtle","turtle","#b98a4e","#6f7f8a","#ffe0a0"],
+            [111,"Cupcake Starfish","star","#f7a8cf","#8fd8d2","#fff6c0"],[112,"Silk Fan Betta","betta","#7a6be0","#b9a8ff","#f0ebff"],
+            [113,"Frosted Flounder","ray","#cfe6f4","#9cc3dc","#ffffff"],[114,"Bengal Stripefish","cat","#e8a13c","#5b3a1e","#3d2513"],
+            [115,"Juniper Jellycap","jelly","#5f9e94","#3f766d","#c9f2ea"],[116,"Rusty Anchor Crab","crab","#a4553a","#6b6f78","#e5b8a0"],
+            [117,"Lilac Lionfish","angel","#c9a5e6","#8f62b8","#fff0ff"],[118,"Harlequin Hogfish","fish","#e0527a","#f2c93f","#5fd0e0"],
+            [119,"Dumpling Octopus","octopus","#f3d3b0","#dba878","#fff3e2"],[120,"Windchime Wrasse","slim","#6fc7d9","#e7b04e","#ffffff"]] },
+        { name: "Rare", weight: 270, color: "#86d3ff", fish: [
+            [121,"Sapphire Samurai Koi","fish","#2f56c8","#e8edf9","#ffcf5a"],[122,"Lantern Jelly","jelly","#6a5fd0","#ffb84a","#fff2a0"],
+            [123,"Ghostly Glassfish","slim","#dff3f3","#b7dcdc","#8fe8e0"],[124,"Maine Coon Mantaray","ray","#8a6a4f","#d9c0a0","#ffe9c4"],
+            [125,"Obsidian Eel","eel","#40365c","#6b5a92","#c25bff"],[126,"Royal Ruffle Betta","betta","#6a2fb0","#f0c040","#ffe9a0"],
+            [127,"Kintsugi Carp","fish","#eceae6","#5d6f94","#f2b92f"],[128,"Thunderpaw Shark","shark","#3d4468","#f7d93b","#fff9b0"],
+            [129,"Porcelain Puffer","puffer","#f8fbff","#3f68c0","#9db8f0"],[130,"Marbled Axolotl","axolotl","#d8d2de","#59506a","#ffffff"],
+            [131,"Seafoam Seadragon","seahorse","#4fc9a8","#c2f5dd","#ffffff"],[132,"Gilded Hermit","snail","#f0c648","#a5402f","#fff3b8"],
+            [133,"Snowbell Whale","whale","#dcecf8","#9fc2e0","#ffffff"],[134,"Carousel Seahorse","seahorse","#f7a0b4","#f2cf5c","#8fe0f0"],
+            [135,"Stained Glass Angelfish","angel","#e2574c","#3f9fd8","#ffe066"],[136,"Masquerade Octopus","octopus","#7a2348","#d9a93c","#ffe3a0"],
+            [137,"Neon Nightcrab","crab","#51458a","#3df0c0","#ff5fd0"],[138,"Winterberry Koi","fish","#f4f8fb","#c02f45","#3f8f5f"],
+            [139,"Sphinx Catfish","cat","#e3c08f","#3f7fa8","#f5cf4a"],[140,"Topaz Turtle","turtle","#e8a92c","#b56f16","#fff2b0"],
+            [141,"Mirrorscale Trout","fish","#cfd9e6","#93a9c4","#ffffff"],[142,"Ember Starfish","star","#ff6a2b","#c22f1c","#ffe07a"],
+            [30,"Glitterfin Sprat","slim","#8fd0c8","#ffe27a","#ffffff"],[29,"Bluebell Goby","round","#6c8fe8","#bcd0ff","#ffffff"],
+            [28,"Silver Paw Sardine","slim","#b9c3cf","#eef3f8","#ffffff"],[27,"Cotton Candy Clownfish","fish","#ff9fd0","#9fdcff","#ffffff"],
+            [26,"Rose Quartz Darter","slim","#f3a6bb","#ffdbe5","#ffffff"],[25,"Minty Moonfish","round","#93e3c1","#d8fff0","#ffffff"]] },
+        { name: "Epic", weight: 60, color: "#c3a0ff", fish: [
+            [143,"Blood Moon Jelly","jelly","#b3203a","#ff6a5a","#ffd2b0"],[144,"Sunken Crown Crab","crab","#c08a2a","#5f2f7a","#ffe48a"],
+            [145,"Winter Solstice Whale","whale","#27406e","#7fb4e8","#ffffff"],[146,"Tempest Leviathan Pup","wyrm","#3a6f8f","#c4f0ff","#ffe45a"],
+            [24,"Lavender Lanternfish","lantern","#9b86cf","#d8caff","#fff27a"],[23,"Honeyglow Tetra","slim","#f2b544","#fff0bf","#ffffff"],
+            [22,"Pearlscale Perch","fish","#efe6dc","#d2bfae","#ffffff"],[21,"Cloudtail Guppy","betta","#c6dcf2","#ffffff","#eaf4ff"],
+            [20,"Emberfin Carp","fish","#b8432f","#ff9142","#ffd59a"],[19,"Rainbow Bubblefish","round","#7fd6ff","#ff9ed2","#fff08a"],
+            [18,"Sakura Koi","fish","#fff0f4","#ff8fb0","#ffc9d8"],[17,"Opal Purrch","cat","#d9f2ea","#f5c6dd","#c8d8ff"],
+            [16,"Velvet Nightfin","betta","#4a2a5e","#a0427e","#e8b0d8"],[15,"Sunflare Goldfish","betta","#ffb02e","#ff7b1f","#fff1b8"],
+            [14,"Amethyst Seahorse","seahorse","#a86be0","#e3c2ff","#ffffff"],[13,"Comet Minnow","slim","#ffd76a","#ff9d5c","#fff7d6"]] },
+        { name: "Legendary", weight: 15, color: "#ffc861", fish: [
+            [147,"Abyssal Lanternking","lantern","#2f3a75","#4f5fc0","#7dfff0"],[148,"Thousand-Year Turtle","turtle","#4f8a6a","#c9a040","#f5ffd0"],
+            [149,"Prismatic Seadrake","wyrm","#ff7fb8","#6fe0ff","#fff07a"],[12,"Frostpurr Trout","cat","#cfeaf5","#7fb7d6","#ffffff"],
+            [11,"Twilight Moonray","ray","#5a5fb8","#c3b4ff","#ffe9a8"],[10,"Nebula Angelfish","angel","#8a4fd1","#ff8fd0","#ffe0ff"],
+            [9,"Crystal Whiskerfish","cat","#a8ecff","#6cc4e8","#ffffff"],[8,"Phoenix Guppy","betta","#ff6a3d","#ffc23d","#fff0b0"],
+            [7,"Stardust Axolotl","axolotl","#ffc2e2","#ff7fb5","#fff2a8"],[6,"Dreamglass Betta","betta","#a5c8ff","#e2a8ff","#ffffff"]] },
+        { name: "Mythic", weight: 5, color: "#ff8fcf", fish: [
+            [150,"Nine-Tailed Catfish","cat","#fff1de","#ff5f4a","#ffd23f"],[151,"Worldshell Turtle","turtle","#2f7f9f","#5fbf6f","#ffffff"],
+            [5,"Aurora Dragonfish","wyrm","#2fbf9f","#8f7bff","#c8ffe9"],[4,"Celestial Purrfin","cat","#6f8dff","#ffd9f0","#fff6b8"],
+            [3,"Moonfire Koi","fish","#dfe7ff","#ff7a4d","#ffd0a8"]] },
+        { name: "Celestial", weight: 2, color: "#fff3a0", fish: [
+            [2,"Voidscale Leviathan","wyrm","#2b2350","#7d5be0","#c9a8ff"],[1,"Eternal Starwyrm","wyrm","#5b3fa8","#f6d77a","#fff3c4"]] }
+    ]);
+    const FISHDEX_WEIGHT = FISHDEX_TIERS.reduce((sum, tier) => sum + tier.weight * tier.fish.length, 0);
+    const FISHDEX_FISH = Object.freeze(FISHDEX_TIERS.flatMap(tier => tier.fish.map(([id, name, shape, body, fin, glow]) =>
+        ({ id: `rare-${id}`, name, shape, body, fin, glow, tier: tier.name, color: tier.color, oneIn: Math.round(FISHDEX_WEIGHT / tier.weight) })))
+        .map((fish, index) => Object.freeze({ ...fish, number: index + 1 })));
+    const FISHDEX_CATCH_EVERY = 10;
+    const fishdexState = { member: 0, filter: "all", tier: "", sort: "number", search: "", fresh: {}, freshFor: 0, data: null, loading: false, error: "", request: 0 };
+    // Shapes and colours above are constants, so this markup never holds outside text.
+    function fishdexArt(fish, caught) {
+        const body = caught ? fish.body : "#463c5c", fin = caught ? fish.fin : "#463c5c", glow = caught ? fish.glow : "#463c5c";
+        const eye = (x, y) => caught ? `<circle cx="${x}" cy="${y}" r="3.4" fill="#fff"/><circle cx="${x + .7}" cy="${y}" r="2" fill="#241a2b"/>` : "";
+        const cheek = (x, y) => caught ? `<circle cx="${x}" cy="${y}" r="2.6" fill="#ff8fb0" opacity=".6"/>` : "";
+        const tail = `<path d="M34 32 12 16q5 16 0 32z" fill="${fin}"/>`;
+        const scales = `<path d="M46 24q5 8 0 16M56 23q5 9 0 18" fill="none" stroke="${glow}" stroke-width="2" stroke-linecap="round"/>`;
+        const shapes = {
+            fish: `${tail}<path d="M44 20q12-14 24 0z" fill="${fin}"/><ellipse cx="57" cy="32" rx="27" ry="15" fill="${body}"/>${scales}<path d="M52 44q6 10 14 1z" fill="${fin}"/>${eye(72, 29)}${cheek(74, 36)}`,
+            slim: `<path d="M26 32 10 20q4 12 0 24z" fill="${fin}"/><path d="M48 23l10-9 6 10z" fill="${fin}"/><ellipse cx="55" cy="32" rx="32" ry="10" fill="${body}"/><path d="M30 32h40" stroke="${glow}" stroke-width="2.4" stroke-linecap="round"/>${eye(76, 29)}`,
+            round: `<path d="M34 32 16 20q3 12 0 24z" fill="${fin}"/><path d="M46 14q10-10 18 0z" fill="${fin}"/><circle cx="55" cy="33" r="22" fill="${body}"/><circle cx="50" cy="42" r="9" fill="${fin}" opacity=".7"/><circle cx="46" cy="25" r="4" fill="${glow}"/>${eye(67, 29)}${cheek(68, 37)}`,
+            betta: `<path d="M44 32Q18 2 6 14q8 8 4 18 6 10-2 20 18 8 36-20z" fill="${fin}"/><path d="M44 22Q52 2 68 10l2 14z" fill="${fin}"/><path d="M50 42q2 18 18 16l-2-16z" fill="${fin}"/><ellipse cx="62" cy="32" rx="22" ry="12" fill="${body}"/><path d="M50 27q4 5 0 10M58 26q4 6 0 12" fill="none" stroke="${glow}" stroke-width="2" stroke-linecap="round"/>${eye(75, 29)}${cheek(75, 36)}`,
+            cat: `${tail}<path d="M62 21 64 7l9 10zM75 18l9-9 0 14z" fill="${body}"/><ellipse cx="57" cy="32" rx="28" ry="15" fill="${body}"/>${scales}<path d="M48 44q6 10 14 1z" fill="${fin}"/><path d="M80 34l13-3M80 37l13 2" stroke="${glow}" stroke-width="1.8" stroke-linecap="round"/>${eye(73, 29)}${cheek(72, 37)}`,
+            angel: `<path d="M34 32 16 22q4 10 0 20z" fill="${fin}"/><path d="M42 22Q44 2 34 0q26 2 32 20zM42 42q2 20-8 22 26-2 32-20z" fill="${fin}"/><path d="M32 32Q54 6 82 32 54 58 32 32z" fill="${body}"/><path d="M48 21v22M58 18v28" stroke="${glow}" stroke-width="2.6" stroke-linecap="round"/>${eye(70, 30)}`,
+            ray: `<path d="M34 34Q18 40 6 56" fill="none" stroke="${fin}" stroke-width="3" stroke-linecap="round"/><path d="M30 34Q44 26 50 6 62 20 86 30 66 42 54 60 46 42 30 34z" fill="${body}"/><path d="M42 34q14 4 32-3" fill="none" stroke="${fin}" stroke-width="3" stroke-linecap="round"/><circle cx="54" cy="22" r="2.6" fill="${glow}"/><circle cx="56" cy="45" r="2.6" fill="${glow}"/>${eye(73, 28)}`,
+            axolotl: `<path d="M36 34Q18 22 6 32q12 12 30 8z" fill="${fin}"/><path d="M60 20 52 8M64 18 62 5M58 45 50 56M64 46l-1 12" stroke="${fin}" stroke-width="4.4" stroke-linecap="round"/><ellipse cx="46" cy="34" rx="20" ry="9" fill="${body}"/><ellipse cx="70" cy="32" rx="18" ry="14" fill="${body}"/><circle cx="40" cy="32" r="2.2" fill="${glow}"/><circle cx="50" cy="35" r="2.2" fill="${glow}"/>${eye(78, 28)}${cheek(77, 36)}`,
+            seahorse: `<path d="M44 14Q30 22 38 36q8 12-2 18-10 2-8-6" fill="none" stroke="${body}" stroke-width="11" stroke-linecap="round"/><path d="M34 26 22 32l10 8z" fill="${fin}"/><circle cx="51" cy="14" r="10" fill="${body}"/><path d="M58 15l15 4" stroke="${body}" stroke-width="6" stroke-linecap="round"/><path d="M44 6l-3-6 8 4 3-5 3 7z" fill="${fin}"/><path d="M42 30l5 2M44 38l5 0" stroke="${glow}" stroke-width="2" stroke-linecap="round"/>${eye(54, 12)}`,
+            lantern: `${tail}<path d="M66 20Q70 2 86 8" fill="none" stroke="${fin}" stroke-width="2.4"/><circle cx="87" cy="10" r="5" fill="${glow}"/><ellipse cx="57" cy="34" rx="27" ry="16" fill="${body}"/>${scales}<path d="M72 42q6 0 9-4" fill="none" stroke="${fin}" stroke-width="2.4" stroke-linecap="round"/>${eye(72, 31)}`,
+            wyrm: `<path d="M8 44Q18 14 32 34T58 36" fill="none" stroke="${body}" stroke-width="12" stroke-linecap="round"/><path d="M26 22l4-12 8 14zM42 44l6 12 6-12z" fill="${fin}"/><ellipse cx="70" cy="30" rx="17" ry="12" fill="${body}"/><path d="M62 20 56 6l12 11zM72 18l4-13 4 15z" fill="${fin}"/><path d="M16 34l4 3M30 34l3-4M46 40l2-4" stroke="${glow}" stroke-width="2.4" stroke-linecap="round"/>${eye(75, 27)}${cheek(75, 35)}`,
+        };
+        Object.assign(shapes, {
+            jelly: `<path d="M34 34q-6 10 0 24M44 36q6 10 0 24M54 36q-6 10 0 22M64 34q6 10 0 24" fill="none" stroke="${fin}" stroke-width="3.4" stroke-linecap="round"/><path d="M24 36Q26 6 49 6t25 30q-6 5-12 0-6 5-13 0-6 5-13 0-6 5-12 0z" fill="${body}"/><path d="M36 14q5-5 10-5" fill="none" stroke="${glow}" stroke-width="3" stroke-linecap="round"/>${eye(42, 25)}${eye(58, 25)}${cheek(36, 31)}${cheek(64, 31)}`,
+            crab: `<path d="M26 40 12 34M27 46 13 48M70 40l14-6M69 46l14 2" stroke="${fin}" stroke-width="4" stroke-linecap="round"/><path d="M28 32 16 22M68 32l12-10" stroke="${body}" stroke-width="5" stroke-linecap="round"/><path d="M8 20q-2-14 12-14l-3 8 9-2q0 12-10 12zM88 20q2-14-12-14l3 8-9-2q0 12 10 12z" fill="${body}"/><ellipse cx="48" cy="40" rx="24" ry="15" fill="${body}"/><path d="M36 48q12 7 24 0" fill="none" stroke="${glow}" stroke-width="2.6" stroke-linecap="round"/><path d="M41 28v-7M55 28v-7" stroke="${body}" stroke-width="3"/>${eye(41, 21)}${eye(55, 21)}${cheek(34, 40)}${cheek(62, 40)}`,
+            octopus: `<path d="M32 38Q20 42 16 54M38 42q-6 8-8 18M46 44q-2 9 0 17M54 44q4 9 2 17M62 42q8 8 10 18M66 38q12 4 16 14" fill="none" stroke="${body}" stroke-width="6" stroke-linecap="round"/><ellipse cx="49" cy="25" rx="23" ry="21" fill="${body}"/><circle cx="38" cy="13" r="3.4" fill="${fin}"/><circle cx="48" cy="9" r="2.6" fill="${fin}"/><circle cx="58" cy="13" r="3" fill="${glow}"/>${eye(42, 28)}${eye(57, 28)}${cheek(36, 35)}${cheek(63, 35)}`,
+            star: `<path d="M48 3l10 19 22 3-16 15 5 21-21-10-21 10 5-21L16 25l22-3z" fill="${body}" stroke="${body}" stroke-width="5" stroke-linejoin="round"/><circle cx="48" cy="13" r="2.4" fill="${glow}"/><circle cx="71" cy="28" r="2.4" fill="${glow}"/><circle cx="25" cy="28" r="2.4" fill="${glow}"/><circle cx="35" cy="53" r="2.4" fill="${fin}"/><circle cx="61" cy="53" r="2.4" fill="${fin}"/>${eye(42, 32)}${eye(54, 32)}${cheek(37, 39)}${cheek(59, 39)}`,
+            turtle: `<path d="M30 42 18 56M60 44l8 13" stroke="${fin}" stroke-width="8" stroke-linecap="round"/><path d="M22 38 10 42" stroke="${fin}" stroke-width="4" stroke-linecap="round"/><circle cx="76" cy="31" r="11" fill="${fin}"/><path d="M18 42Q20 10 44 10t26 32z" fill="${body}"/><path d="M36 14l-6 14 8 13M52 14l6 14-8 13M30 28h28" fill="none" stroke="${glow}" stroke-width="2.2" stroke-linejoin="round"/>${eye(80, 28)}${cheek(80, 35)}`,
+            eel: `<path d="M8 22q10-14 20 2t20 10 22-6" fill="none" stroke="${fin}" stroke-width="17" stroke-linecap="round"/><path d="M8 24q10-14 20 2t20 10 22-6" fill="none" stroke="${body}" stroke-width="11" stroke-linecap="round"/><ellipse cx="74" cy="28" rx="13" ry="10" fill="${body}"/><path d="M18 22l2 5M34 32l4-3M50 38l1-5" stroke="${glow}" stroke-width="2.4" stroke-linecap="round"/>${eye(78, 25)}${cheek(78, 33)}`,
+            puffer: `<path d="M50 4v56M22 32h56M30 12l40 40M70 12 30 52M38 6l24 52M62 6 38 58" stroke="${fin}" stroke-width="3" stroke-linecap="round"/><path d="M30 32 14 22q3 10 0 20z" fill="${fin}"/><circle cx="50" cy="32" r="22" fill="${body}"/><path d="M34 42q14 12 30 2-4 10-15 10t-15-12z" fill="${glow}"/>${eye(60, 27)}${eye(44, 27)}${cheek(38, 35)}${cheek(65, 35)}`,
+            shark: `<path d="M28 34 8 14q4 18 0 38z" fill="${body}"/><path d="M44 22 52 4l14 18z" fill="${body}"/><path d="M22 34Q46 10 88 30 66 52 22 34z" fill="${body}"/><path d="M34 38q24 12 50-6-20 6-50 6z" fill="${glow}"/><path d="M50 42l-2 15 14-13z" fill="${fin}"/><path d="M60 26v8M65 26v8" stroke="${fin}" stroke-width="2" stroke-linecap="round"/>${eye(75, 27)}`,
+            whale: `<path d="M22 30Q10 26 6 12q10 0 14 6 2-8 10-10 2 14-4 22z" fill="${body}"/><path d="M16 30Q34 8 62 12q26 4 26 24-2 20-32 20-28 0-40-26z" fill="${body}"/><path d="M34 48q26 6 53-9-3 17-31 17-13 0-22-8z" fill="${glow}"/><path d="M54 46l-6 14 14-10z" fill="${fin}"/><path d="M62 11q-1-6-7-7M62 11q1-6 7-7" fill="none" stroke="${fin}" stroke-width="2.4" stroke-linecap="round"/>${eye(75, 30)}${cheek(71, 37)}`,
+            shrimp: `<path d="M20 50q-10 2-13 9M20 50q-10-4-15 0" stroke="${fin}" stroke-width="4" stroke-linecap="round"/><path d="M22 48Q26 18 56 18q22 0 26 12-10 10-24 6-14-2-20 14-6 8-16-2z" fill="${body}"/><path d="M38 24l7 15M50 19l4 17M30 34l11 9" stroke="${glow}" stroke-width="2.4" stroke-linecap="round"/><path d="M52 37l-3 9M60 38l-1 9M68 37l2 8" stroke="${fin}" stroke-width="2.6" stroke-linecap="round"/><path d="M76 20q6-14 16-14M78 22q8-8 15-7" fill="none" stroke="${fin}" stroke-width="2" stroke-linecap="round"/>${eye(73, 25)}${cheek(70, 32)}`,
+            snail: `<path d="M12 52q18 8 60 2 14-4 12-16" fill="none" stroke="${fin}" stroke-width="10" stroke-linecap="round"/><path d="M82 34 80 20M87 34l4-13" stroke="${fin}" stroke-width="3" stroke-linecap="round"/><circle cx="44" cy="31" r="22" fill="${body}"/><path d="M44 31q0-7 7-6 8 3 5 12-5 9-15 6-12-6-8-19 6-10 18-9" fill="none" stroke="${glow}" stroke-width="3.2" stroke-linecap="round"/>${eye(80, 19)}${eye(91, 20)}${cheek(83, 44)}`,
+        });
+        return `<svg viewBox="0 0 96 64" width="96" height="64" aria-hidden="true" style="max-width:100%;height:auto;display:block;margin:0 auto">${shapes[fish.shape]}</svg>`;
+    }
+    // Keeps only known fish with sensible counts, whatever the server or cache holds.
+    function fishdexClean(raw) {
+        const fish = {};
+        for (const { id } of FISHDEX_FISH) {
+            const count = raw?.fish?.[id];
+            if (Number.isSafeInteger(count) && count > 0) fish[id] = count;
+        }
+        const updated = Date.parse(raw?.updated_at || "");
+        return { fish, found: raw?.found === true, updatedAt: Number.isFinite(updated) ? updated : 0 };
+    }
+    function fishdexCached(member) {
+        const saved = readLocalJSON(FISHDEX_CACHE_KEY + member, null);
+        return saved ? { ...fishdexClean({ ...saved, updated_at: saved.updated_at }), loadedAt: 0, offline: true } : null;
+    }
+    function fishdexVisible() {
+        return extensionsActiveTab === "progress" && extensionsProgressTab === "fishdex" && !!extensionsPanelContent?.isConnected;
+    }
+    async function fishdexLoad(member) {
+        const request = ++fishdexState.request;
+        fishdexState.loading = true;
+        fishdexState.error = "";
+        try {
+            const raw = JSON.parse(await fetchTextWithTimeout(`${FISHDEX_URL}?member=${member}`, 10_000));
+            if (raw?.ok !== true || Number(raw.member) !== member) throw new Error("Unexpected answer");
+            if (request !== fishdexState.request) return;
+            const mine = member === currentAccountMemberNumber(), before = mine ? fishdexCached(member) : null;
+            fishdexState.data = { ...fishdexClean(raw), loadedAt: Date.now(), offline: false };
+            // PawID only says how many were caught, so show here which ones are new since the last visit.
+            if (before) {
+                const fresh = {};
+                for (const [id, count] of Object.entries(fishdexState.data.fish)) if (count > (before.fish[id] || 0)) fresh[id] = { added: count - (before.fish[id] || 0), first: !before.fish[id] };
+                if (Object.keys(fresh).length || fishdexState.freshFor !== member) Object.assign(fishdexState, { fresh, freshFor: member });
+            }
+            // Only your own Fishdex is kept, to compare with and for when Supabase cannot be reached.
+            if (mine) writeLocalJSON(FISHDEX_CACHE_KEY + member, { fish: fishdexState.data.fish, found: raw.found === true, updated_at: raw.updated_at });
+        } catch (e) {
+            if (request !== fishdexState.request) return;
+            warn("Fishdex could not be loaded:", e);
+            fishdexState.error = e?.message === "HTTP 404" ? "The Fishdex service is not set up yet." : "Could not reach the Fishdex. Try Refresh in a moment.";
+        }
+        fishdexState.loading = false;
+        // Replace only this page's own part, so scrolling and other pages stay as they are.
+        if (fishdexVisible()) { fishdexPaint(); subbysCatRefreshSections(); }
+    }
+    function fishdexSelect(member) {
+        fishdexState.member = member;
+        fishdexState.data = member === currentAccountMemberNumber() ? fishdexCached(member) : null;
+        Object.assign(fishdexState, { filter: "all", tier: "", search: "" });
+        void fishdexLoad(member);
+    }
+    function fishdexPeople() {
+        const mine = currentAccountMemberNumber();
+        const room = (Array.isArray(window.ChatRoomCharacter) ? window.ChatRoomCharacter : [])
+            .map(C => ({ member: Number(C?.MemberNumber), name: String(C?.Nickname || C?.Name || "Player").slice(0, 40) }))
+            .filter(p => Number.isSafeInteger(p.member) && p.member > 0 && p.member !== mine && p.member !== FISHDEX_PAWID);
+        return [{ member: mine, name: "My Fishdex" }, ...room];
+    }
+    function renderExtensionsFishdex(container) {
+        const mine = currentAccountMemberNumber();
+        const host = document.createElement("div");
+        host.className = "SubbysFishdex";
+        container.appendChild(host);
+        if (!mine) {
+            const section = makeExtensionsSection("Fishdex");
+            section.append("Log in to see your Fishdex.");
+            host.appendChild(section);
+            return;
+        }
+        // Back to your own page when the person you were looking at has left, or after an account switch.
+        const known = fishdexPeople().some(p => p.member === fishdexState.member);
+        if (!known) fishdexSelect(mine);
+        else if (!fishdexState.loading && Date.now() - (fishdexState.data?.loadedAt || 0) > FISHDEX_FRESH_MS) void fishdexLoad(fishdexState.member);
+        fishdexPaint();
+    }
+    function fishdexPaint() {
+        const host = extensionsPanelContent?.querySelector(".SubbysFishdex");
+        if (!host) return;
+        const colors = getExtensionsStyle(), { data, loading, error, filter, tier, sort, search, member } = fishdexState;
+        const focused = host.contains(document.activeElement) ? document.activeElement?.dataset?.fishdexControl : null;
+        host.replaceChildren();
+        if (fishdexState.filter === "new" && !Object.keys(fishdexState.fresh).length) fishdexState.filter = "all";
+        const own = member === currentAccountMemberNumber(), fish = data?.fish || {};
+        const fresh = own && fishdexState.freshFor === member ? fishdexState.fresh : {}, freshIds = Object.keys(fresh);
+        const caught = FISHDEX_FISH.filter(f => fish[f.id]).length, total = Object.values(fish).reduce((a, b) => a + b, 0);
+        const text = (parent, value, style = {}) => {
+            const node = document.createElement("div");
+            node.textContent = value;
+            Object.assign(node.style, { color: colors.muted, lineHeight: "1.45", ...style });
+            parent.appendChild(node);
+            return node;
+        };
+        const control = (node, key) => { node.dataset.fishdexControl = key; return node; };
+
+        const summary = makeExtensionsSection("Fishdex");
+        const top = document.createElement("div");
+        Object.assign(top.style, { display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center", marginBottom: "10px" });
+        const picker = control(document.createElement("select"), "person");
+        picker.setAttribute("aria-label", "Whose Fishdex to show");
+        Object.assign(picker.style, { flex: "1 1 170px", minWidth: "0", minHeight: "34px", padding: "5px 8px", borderRadius: "8px", border: `1px solid ${colors.border}`, background: colors.surface, color: colors.text, font: "inherit" });
+        for (const person of fishdexPeople()) {
+            const option = document.createElement("option");
+            option.value = String(person.member);
+            option.textContent = person.name === "My Fishdex" && person.member === currentAccountMemberNumber() ? person.name : `${person.name} (#${person.member})`;
+            option.selected = person.member === member;
+            Object.assign(option.style, { background: "#2b2631", color: "#fffff0" });
+            picker.appendChild(option);
+        }
+        picker.addEventListener("change", () => { fishdexSelect(Number(picker.value)); fishdexPaint(); });
+        // Native BC listens for keys on the page; arrow keys here must only move the list.
+        picker.addEventListener("keydown", event => event.stopPropagation());
+        const refresh = control(makeExtensionsButton(loading ? "Loading…" : "Refresh", () => { void fishdexLoad(member); fishdexPaint(); }), "refresh");
+        refresh.disabled = loading;
+        top.append(picker, refresh);
+        summary.appendChild(top);
+        if (data) {
+            text(summary, `${caught} of ${FISHDEX_FISH.length} species · ${total.toLocaleString()} ${total === 1 ? "catch" : "catches"}`, { color: colors.text, fontWeight: "bold", marginBottom: "6px" });
+            const track = document.createElement("div"), bar = document.createElement("div");
+            track.setAttribute("role", "progressbar");
+            track.setAttribute("aria-label", "Species caught");
+            track.setAttribute("aria-valuemin", "0");
+            track.setAttribute("aria-valuemax", String(FISHDEX_FISH.length));
+            track.setAttribute("aria-valuenow", String(caught));
+            Object.assign(track.style, { height: "10px", borderRadius: "9px", background: "#0005", overflow: "hidden", marginBottom: "8px" });
+            Object.assign(bar.style, { height: "100%", width: `${caught / FISHDEX_FISH.length * 100}%`, borderRadius: "9px", background: "linear-gradient(90deg,#86d3ff,#ff8fcf)" });
+            track.appendChild(bar);
+            summary.appendChild(track);
+        }
+        const status = text(summary, "", { fontSize: "12px" });
+        status.setAttribute("role", "status");
+        status.textContent = error ? error + (data ? " Showing the last saved copy." : "")
+            : loading && !data ? "Loading catches…"
+            : !data ? ""
+            : !data.found ? (own ? `No catches saved for you yet. Every ${FISHDEX_CATCH_EVERY} fishies you earn from PawID is one catch: try !daily, Snack Time or !heist.` : "No catches saved for this player yet.")
+            : `Last update from PawID: ${new Date(data.updatedAt).toLocaleString()}.`;
+        if (freshIds.length) {
+            const first = freshIds.filter(id => fresh[id].first).length, added = freshIds.reduce((sum, id) => sum + fresh[id].added, 0);
+            text(summary, `Since your last visit: ${added} ${added === 1 ? "catch" : "catches"}, ${first} new species.`, { color: colors.text, fontWeight: "bold", marginTop: "6px" });
+        }
+        if (error) Object.assign(status.style, { color: colors.text, fontWeight: "bold" });
+        host.appendChild(summary);
+
+        if (data) {
+            const section = makeExtensionsSection("Species");
+            const makeBar = () => {
+                const bar = document.createElement("div");
+                Object.assign(bar.style, { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center", marginBottom: "9px" });
+                section.appendChild(bar);
+                return bar;
+            };
+            const bar = makeBar();
+            const filters = [["all", `All ${FISHDEX_FISH.length}`], ["caught", `Caught ${caught}`], ["missing", `Missing ${FISHDEX_FISH.length - caught}`]];
+            if (freshIds.length) filters.push(["new", `New ${freshIds.length}`]);
+            for (const [key, label] of filters) {
+                const button = control(makeExtensionsButton(filter === key ? `✓ ${label}` : label, () => { fishdexState.filter = key; fishdexPaint(); }, { active: filter === key }), key);
+                button.setAttribute("aria-pressed", String(filter === key));
+                bar.appendChild(button);
+            }
+            const sorts = { number: "Sort: number", rarest: "Sort: rarest", count: "Sort: most caught" }, order = Object.keys(sorts);
+            bar.appendChild(control(makeExtensionsButton(sorts[sort], () => { fishdexState.sort = order[(order.indexOf(sort) + 1) % order.length]; fishdexPaint(); }), "sort"));
+            const find = control(document.createElement("input"), "search");
+            find.type = "search";
+            find.value = search;
+            find.placeholder = "Name or number";
+            find.setAttribute("aria-label", "Find a caught fish by name, or any fish by number");
+            Object.assign(find.style, { flex: "1 1 130px", minWidth: "0", minHeight: "34px", padding: "5px 9px", boxSizing: "border-box", borderRadius: "8px", border: `1px solid ${colors.border}`, background: colors.surface, color: colors.text, font: "inherit" });
+            // Typing must not reach the game's own keyboard shortcuts.
+            for (const type of ["keydown", "keyup", "keypress"]) find.addEventListener(type, event => event.stopPropagation());
+            find.addEventListener("input", () => { fishdexState.search = find.value; fishdexFill(); });
+            bar.appendChild(find);
+            const tiers = makeBar();
+            for (const t of FISHDEX_TIERS) {
+                const have = t.fish.filter(([id]) => fish[`rare-${id}`]).length, on = tier === t.name;
+                // A plain chip, because the kitten theme repaints ordinary buttons and would hide the rarity colour.
+                const chip = control(document.createElement("div"), `tier-${t.name}`);
+                chip.textContent = `${on ? "✓ " : ""}${t.name} ${have}/${t.fish.length}`;
+                chip.title = `Each ${t.name} species: about 1 in ${Math.round(FISHDEX_WEIGHT / t.weight).toLocaleString()} catches`;
+                chip.tabIndex = 0;
+                chip.setAttribute("role", "button");
+                chip.setAttribute("aria-pressed", String(on));
+                Object.assign(chip.style, { padding: "5px 10px", borderRadius: "99px", border: `1px solid ${t.color}`, background: on ? t.color : "#1d1826", color: on ? "#1d1826" : t.color, fontSize: "12px", fontWeight: "bold", cursor: "pointer", userSelect: "none" });
+                const pick = () => { fishdexState.tier = on ? "" : t.name; fishdexPaint(); };
+                chip.addEventListener("click", pick);
+                chip.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); pick(); } });
+                tiers.appendChild(chip);
+            }
+            const grid = document.createElement("div"), empty = document.createElement("div");
+            grid.setAttribute("role", "list");
+            Object.assign(grid.style, { display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(min(124px,calc(50% - 5px)),1fr))", gap: "9px" });
+            Object.assign(empty.style, { color: colors.muted, lineHeight: "1.45" });
+            const card = f => {
+                const count = fish[f.id] || 0, node = document.createElement("div"), added = fresh[f.id];
+                node.setAttribute("role", "listitem");
+                node.dataset.fish = f.id;
+                node.title = `${f.tier}: about 1 in ${f.oneIn.toLocaleString()} catches`;
+                Object.assign(node.style, { position: "relative", minWidth: "0", padding: "9px 8px 10px", borderRadius: "11px", textAlign: "center", overflowWrap: "anywhere",
+                    border: `1px ${count ? "solid" : "dashed"} ${count ? f.color : colors.border}`, background: count ? `radial-gradient(circle at 50% 28%,${f.color}38,#1d1826 76%)` : "#1d1826",
+                    boxShadow: count && f.oneIn >= 10_000 ? `0 0 12px ${f.color}88` : "none" });
+                node.innerHTML = fishdexArt(f, count > 0);
+                // Like a real field guide, a fish keeps its name to itself until it is caught.
+                text(node, `#${String(f.number).padStart(3, "0")}`, { color: "#cbbfca", fontSize: "11px", marginTop: "5px" });
+                text(node, count ? f.name : "???", { color: count ? "#fffff0" : "#cbbfca", fontWeight: "bold", fontSize: "13px", lineHeight: "1.25", marginTop: "1px" });
+                text(node, f.tier, { color: f.color, fontSize: "11px", marginTop: "3px" });
+                text(node, count ? `×${count.toLocaleString()}` : `1 in ${f.oneIn.toLocaleString()}`, { color: count ? "#fffff0" : "#cbbfca", fontSize: "12px", marginTop: "2px" });
+                if (added) text(node, added.first ? "NEW" : `+${added.added}`, { position: "absolute", top: "6px", right: "6px", padding: "1px 7px", borderRadius: "99px", background: "#ff8fcf", color: "#2b1226", fontSize: "11px", fontWeight: "bold" });
+                return node;
+            };
+            const fishdexFill = () => {
+                const wanted = fishdexState.search.trim().toLowerCase(), number = /^#?0*(\d{1,3})$/.exec(wanted);
+                const list = FISHDEX_FISH.filter(f => (filter === "all" || (filter === "new" ? fresh[f.id] : (filter === "caught") === !!fish[f.id])) && (!tier || f.tier === tier)
+                    && (!wanted || (number ? f.number === Number(number[1]) : fish[f.id] && f.name.toLowerCase().includes(wanted))));
+                if (sort === "rarest") list.sort((a, b) => b.number - a.number);
+                if (sort === "count") list.sort((a, b) => (fish[b.id] || 0) - (fish[a.id] || 0) || a.number - b.number);
+                grid.replaceChildren(...list.map(card));
+                empty.textContent = list.length ? "" : wanted ? "No caught fish matches that. Uncaught fish can only be found by number." : filter === "missing" ? "Nothing missing here. Purrfect!" : "Nothing here yet. The first one is out there!";
+                subbyUiAdjustFonts(extensionsPanelElement);
+            };
+            fishdexFill();
+            section.appendChild(grid);
+            section.appendChild(empty);
+            host.appendChild(section);
+        }
+        const note = text(host, `Opening this page asks Marvelous's Supabase for one player's catches by member number. Every ${FISHDEX_CATCH_EVERY} fishies you earn from PawID is one catch; gifts and steals do not count. New catches arrive here within about 15 seconds.`, { fontSize: "12px", padding: "0 4px" });
+        note.className = "SubbysFishdexNote";
+        subbyUiAdjustFonts(extensionsPanelElement);
+        if (focused) host.querySelector(`[data-fishdex-control="${focused}"]`)?.focus({ preventScroll: true });
+    }
     function renderExtensionsProgress(container) {
         const nav = document.createElement("div");
         Object.assign(nav.style, { display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "12px" });
@@ -17488,6 +17833,7 @@ function SubbysPlushiesPageMain() {
             ["stats", "Stats"],
             ["achievements", "Achievements"],
             ["plushies", "Plushies"],
+            ["fishdex", "Fishdex"],
             ["battlehistory", "Battle History"],
             ["backup", "Backup"],
         ];
@@ -17500,6 +17846,7 @@ function SubbysPlushiesPageMain() {
         container.appendChild(nav);
         if (extensionsProgressTab === "achievements") renderExtensionsAchievements(container);
         else if (extensionsProgressTab === "plushies") renderExtensionsPlushies(container);
+        else if (extensionsProgressTab === "fishdex") renderExtensionsFishdex(container);
         else if (extensionsProgressTab === "battlehistory") renderExtensionsHistory(container);
         else if (extensionsProgressTab === "backup") renderExtensionsBackup(container);
         else renderExtensionsStats(container);
@@ -18920,6 +19267,7 @@ function SubbysPlushiesPageMain() {
         };
         for (const [label, tab] of [["⌂ Home","status"],["⌕ Find a feature","find"],["📖 Lore","lore"],["📈 Progress","progress"],["⚙ Settings","settings"],["⌨ Help & commands","commands"]])
             add(label,()=>extensionsMobileNavigate(tab));
+        add("🐟 Fishdex",()=>{extensionsProgressTab='fishdex';extensionsMobileNavigate('progress');});
         add("👗 Wardrobe",()=>extensionsMobileNavigate('wardrobe'));
         add("🎭 Emotes & X-Ray",()=>extensionsMobileNavigate('essentials'));
         add("🧸 Pick Plushie",()=>mobilePlushBrowser());
@@ -19242,6 +19590,9 @@ function SubbysPlushiesPageMain() {
         } else if (requestedTab === "plushies") {
             extensionsProgressTab = "plushies";
             extensionsActiveTab = "progress";
+        } else if (requestedTab === "fishdex") {
+            extensionsProgressTab = "fishdex";
+            extensionsActiveTab = "progress";
         } else if (requestedTab === "history") {
             extensionsProgressTab = "battlehistory";
             extensionsActiveTab = "progress";
@@ -19378,6 +19729,11 @@ function SubbysPlushiesPageMain() {
         });
         utilityToolButton.title='Plushie emotes and local clothing X-Ray previews';
         tabs.appendChild(utilityToolButton);
+        const fishdexToolButton = makeExtensionsButton('🐟 Fishdex', () => {
+            extensionsProgressTab='fishdex';extensionsActiveTab='progress';renderExtensionsPanel();
+        });
+        fishdexToolButton.title='Collect 151 fish with PawID';
+        tabs.appendChild(fishdexToolButton);
         const loreToolButton = makeExtensionsButton('📖 Plushie Lore', () => {
             extensionsActiveTab='lore';renderExtensionsPanel();
         });
@@ -20582,6 +20938,10 @@ function SubbysPlushiesPageMain() {
             });
             return true;
         }
+        if (command === "/plushiefishdex" || command === "/fishdex") {
+            requireReady(() => openExtensionsPanel("fishdex"));
+            return true;
+        }
         if (command === "/plushiebackup") {
             requireReady(() => {
                 extensionsProgressTab = "backup";
@@ -21757,15 +22117,9 @@ function SubbysPlushiesPageMain() {
         const targetPronouns = context.targetPronouns || characterPronouns(context.targetCharacter);
         const ownerPronouns = context.self ? sourcePronouns : targetPronouns;
         const plushName = String(context.plushName || currentPlushName() || "plushie").trim() || "plushie";
-        const held = context.sourceCharacter ? getHeld(context.sourceCharacter) : null;
-        const craftName = isOurs(held) && plushNameForItem(held) === plushName ? craftedPlushName(held) : '';
         const plushPhrase = /^plushie$/i.test(plushName)
             ? `${sourcePronouns.possessive} plushie`
             : `${sourcePronouns.possessive} ${plushName} plushie`;
-        // Defer custom labels until after character/pronoun substitution so a
-        // name containing a token or replacement metacharacter stays literal.
-        const craftToken = '\u0000SubbyCraftLabel\u0000';
-        const phrase = craftName ? craftToken : plushPhrase;
         let text = String(template || "")
             .replaceAll("{SourceSubject}", sourcePronouns.subject)
             .replaceAll("{SourceObject}", sourcePronouns.object)
@@ -21777,8 +22131,8 @@ function SubbysPlushiesPageMain() {
             .replaceAll("{TargetReflexive}", targetPronouns.reflexive)
             .replaceAll("{SourcePossessiveName}", dialoguePossessiveName(sourceName))
             .replaceAll("{TargetPossessiveName}", dialoguePossessiveName(targetName))
-            .replaceAll("{Plushie}", () => phrase)
-            .replaceAll("the plushie", () => phrase);
+            .replaceAll("{Plushie}", plushPhrase)
+            .replaceAll("the plushie", plushPhrase);
         text = text
             .replace(/\btheir\b/gi, ownerPronouns.possessive)
             .replace(/\btheirs\b/gi, ownerPronouns.possessive === "his" ? "his" : `${ownerPronouns.possessive}s`)
@@ -21789,7 +22143,7 @@ function SubbysPlushiesPageMain() {
             .replaceAll("{Source}", sourceName)
             .replaceAll("{Target}", targetName);
         text = text.replace(/([A-Za-z0-9_ -]+)'s's\b/g, "$1's");
-        return craftName ? text.replaceAll(craftToken, () => `${sourcePronouns.possessive} plushie named ${craftName}`) : text;
+        return text;
     }
     function characterPronouns(C) {
         const SHE = Object.freeze({ subject: "she", object: "her", possessive: "her", reflexive: "herself" });
@@ -28660,7 +29014,6 @@ function SubbysPlushiesPageMain() {
         return {
             Name: ASSET_NAME,
             Description: DISPLAY_NAME,
-            CraftGroup: ASSET_NAME,
             Value: 0,
             Difficulty: 0,
             Random: false,
@@ -28853,78 +29206,10 @@ function SubbysPlushiesPageMain() {
             asset.Extended = true;
             if (asset.Archetype == null) asset.Archetype = resolveModularArchetype();
             asset.Description = DISPLAY_NAME;
-            asset.CraftGroup = ASSET_NAME;
             registerNativeModularData(asset, groupName);
             if (groupName === GROUP) primaryAsset = asset;
         }
         return primaryAsset || AssetGet(FAMILY, GROUP, ASSET_NAME);
-    }
-    // Register the existing native modular asset in BC's crafting lookup. No
-    // synthetic asset per craft, inventory grants, custom save codec or server writes.
-    const plushCraftState = { hooks: [], lastError: '', lastReason: '', registered: [] };
-    function plushCraftRegistry() {
-        // Recent BC releases can expose this as a global lexical binding rather
-        // than a property on window. Never create a replacement global table.
-        try {
-            const table = typeof CraftingAssets !== 'undefined' ? CraftingAssets : window.CraftingAssets;
-            return table && typeof table === 'object' && !Array.isArray(table) && !(table instanceof Map) ? table : null;
-        } catch (_) { return null; }
-    }
-    function syncPlushCrafting(reason = 'manual') {
-        plushCraftState.lastReason = reason;
-        try {
-            const table = plushCraftRegistry();
-            if (!table) return false;
-            // Do not prepopulate an uninitialized cache: BC may use emptiness to
-            // decide when to construct its complete native crafting catalog.
-            if (!Object.keys(table).length) return false;
-            const existing = table[ASSET_NAME];
-            if (existing != null && !Array.isArray(existing)) return false;
-            const next = (existing || []).slice();
-            for (const group of PLUSH_GROUPS) {
-                const asset = window.AssetGet?.(FAMILY, group, ASSET_NAME);
-                if (!asset || asset.Name !== ASSET_NAME || asset.Group?.Name !== group) continue;
-                const index = next.findIndex(a => a?.Name === ASSET_NAME && a?.Group?.Name === group);
-                if (index < 0) next.push(asset);
-                else if (next[index] !== asset) next[index] = asset;
-            }
-            if (!next.length) return false;
-            if (!existing || next.length !== existing.length || next.some((a,i) => a !== existing[i]))
-                table[ASSET_NAME] = next;
-            plushCraftState.registered = next.filter(a => a?.Name === ASSET_NAME && PLUSH_GROUPS.includes(a?.Group?.Name)).map(a => a.Group.Name);
-            plushCraftState.lastError = '';
-            return plushCraftState.registered.length > 0;
-        } catch (e) { plushCraftState.lastError = String(e?.message || e); return false; }
-    }
-    function installPlushCrafting() {
-        syncPlushCrafting('asset registration');
-        if (!plushCraftState.hooks.includes('CraftingLoad') && typeof window.CraftingLoad === 'function') {
-            if (installHook('CraftingLoad', 10000, (args, next) => {
-                syncPlushCrafting('before crafting load');
-                const result = next(args);
-                syncPlushCrafting('after crafting load');
-                if (result && typeof result.then === 'function') {
-                    // Observe async initialization without changing the native return value.
-                    void Promise.resolve(result).then(() => syncPlushCrafting('async crafting load'), () => {});
-                }
-                return result;
-            })) plushCraftState.hooks.push('CraftingLoad');
-        }
-        if (!plushCraftState.hooks.includes('CraftingValidate') && typeof window.CraftingValidate === 'function') {
-            if (installHook('CraftingValidate', 10000, (args, next) => {
-                if (args.some(value => value?.Item === ASSET_NAME || value?.Craft?.Item === ASSET_NAME))
-                    syncPlushCrafting('native plush craft validation');
-                return next(args);
-            })) plushCraftState.hooks.push('CraftingValidate');
-        }
-        window.SubbysPlushiesCrafting = Object.freeze({
-            status: () => ({ version: VERSION, nativeRegistry: !!plushCraftRegistry(),
-                groups: (Array.isArray(plushCraftRegistry()?.[ASSET_NAME]) ? plushCraftRegistry()[ASSET_NAME] : []).filter(a => a?.Name === ASSET_NAME && PLUSH_GROUPS.includes(a?.Group?.Name)).map(a => a.Group.Name),
-                hooks: [...plushCraftState.hooks], lastReason: plushCraftState.lastReason,
-                lastError: plushCraftState.lastError, storage: 'BC native crafting library' }),
-            refresh: () => syncPlushCrafting('manual refresh'),
-        });
-        return true;
     }
     function wardrobeCatalogStatus(entry) {
         const group = findRuntimeAssetGroup(entry.group);
@@ -29762,7 +30047,6 @@ function SubbysPlushiesPageMain() {
         log(`Wardrobe ${wardrobeState.status}: ${wardrobeState.registered.join(", ") || "none"}.`);
         return wardrobeState.status === "registered-native";
     }
-    const plushCraftNativeCallbacks = new Map();
     function ensureExtendedCallbacks() {
         const load = () => {
             plushMenuPage = "characters";
@@ -29778,23 +30062,10 @@ function SubbysPlushiesPageMain() {
         };
         for (const groupName of PLUSH_GROUPS) {
             const prefix = extendedPrefixForGroup(groupName);
-            const fallbacks = { Init: () => {}, Load: load, Draw: draw, Click: click };
-            for (const suffix of Object.keys(fallbacks)) {
-                const key = `${prefix}${suffix}`;
-                if (!plushCraftNativeCallbacks.has(key))
-                    plushCraftNativeCallbacks.set(key, typeof window[key] === 'function' ? window[key] : null);
-            }
-            const nativeEditorAvailable = ['Load', 'Draw', 'Click'].every(suffix => plushCraftNativeCallbacks.get(`${prefix}${suffix}`));
-            for (const [suffix, fallback] of Object.entries(fallbacks)) {
-                const key = `${prefix}${suffix}`;
-                const native = plushCraftNativeCallbacks.get(key);
-                window[key] = function (...args) {
-                    // BC owns the crafting preview and commits its ItemProperty.
-                    // Prefer a complete generated native modular editor in that screen.
-                    if (window.CurrentScreen === 'Crafting' && nativeEditorAvailable && native) return native.apply(this, args);
-                    return fallback.apply(this, args);
-                };
-            }
+            window[`${prefix}Init`] = () => {};
+            window[`${prefix}Load`] = load;
+            window[`${prefix}Draw`] = draw;
+            window[`${prefix}Click`] = click;
         }
     }
     function searchResults() {
@@ -30212,35 +30483,6 @@ function SubbysPlushiesPageMain() {
     }
     function clickCustomPlushMenu() {
         if (nativeLayeringVisible()) return true;
-        if (window.CurrentScreen === 'Crafting') {
-            if (mouseInRect({ x: MENU.CloseX, y: MENU.CloseY, w: MENU.CloseW, h: MENU.CloseH })) {
-                closeCustomPlushMenu(); return true;
-            }
-            if (plushMenuPage === 'subbycat') {
-                if (mouseInRect(USE_MENU_BACK_RECT)) {
-                    plushMenuPage = 'characters'; plushMenuListPage = 0;
-                    window.setTimeout(refreshPlushSearchInput, 0); return true;
-                }
-                for (const [index, entry] of SUBBYCAT_MENU.entries()) {
-                    if (mouseInRect(menuRect('subbycat', index))) { setPlushOption(entry.option); return true; }
-                }
-                return true;
-            }
-            const page = menuPageNavigation(currentCharacterMenuEntries());
-            if (page.hasPrevious && page.hasNext && mouseInRect(USE_MENU_PREVIOUS_RECT)) {
-                plushMenuListPage--; return true;
-            }
-            if (page.label && mouseInRect(USE_MENU_NAV_RECT)) {
-                plushMenuListPage += page.direction; return true;
-            }
-            for (const [index, entry] of page.items.entries()) {
-                if (!mouseInRect(menuGridRect(index))) continue;
-                if (entry.submenu) { plushMenuPage = 'subbycat'; plushMenuListPage = 0; removePlushSearchInput(); }
-                else if (validPublicPlushOption(entry.option)) setPlushOption(entry.option);
-                return true;
-            }
-            return true;
-        }
         if (mouseInRect({ x: MENU.CloseX, y: MENU.CloseY, w: MENU.CloseW, h: MENU.CloseH })) {
             closeCustomPlushMenu();
             return true;
@@ -30509,18 +30751,6 @@ function SubbysPlushiesPageMain() {
         if (blockLockedPlushMutation(item, "change its character")) return false;
         const wireOption = publicToWirePlushOption(optionIndex);
         void ensureRenderImage(wireOption);
-        if (window.CurrentScreen === 'Crafting') {
-            // Never mutate equipped player items or progress from a craft preview.
-            if (C === window.Player || isLocalPlayerCharacter(C) || item !== window.DialogFocusItem ||
-                getEquippedPlushItems(window.Player).includes(item)) return false;
-            const previousLast = lastPlushOption;
-            try {
-                if (!setItemPlushState(item, wireOption)) return false;
-                ensureNativeTransform(item);
-                refresh(C, false);
-                return true;
-            } finally { lastPlushOption = previousLast; }
-        }
         const previousWireOption = getItemPlushOption(item);
         const previousOption = wireToPublicPlushOption(previousWireOption);
         const previousState = rememberCharacterPlushState(C, item);
@@ -30539,15 +30769,14 @@ function SubbysPlushiesPageMain() {
     }
     function validate() {
         const problems = [];
-        const critical = [];
         const asset = AssetGet(FAMILY, GROUP, ASSET_NAME);
         if (!asset) {
-            critical.push("AssetGet returned null.");
+            problems.push("AssetGet returned null.");
         } else {
             if (!Array.isArray(asset.Layer) || asset.Layer.length !== PLUSHES.length) {
-                critical.push(`Expected ${PLUSHES.length} layers.`);
+                problems.push(`Expected ${PLUSHES.length} layers.`);
             }
-            if (!asset.Extended) critical.push("Asset is not marked Extended.");
+            if (!asset.Extended) problems.push("Asset is not marked Extended.");
             if (!Array.isArray(asset.AllowActivity) || !asset.AllowActivity.includes(HUG_TIGHTLY_ACTIVITY_NAME)) {
                 problems.push("Asset does not expose the Hug Tightly activity.");
             }
@@ -30561,33 +30790,33 @@ function SubbysPlushiesPageMain() {
             }
             const expectedArchetype = resolveModularArchetype();
             if (expectedArchetype != null && asset.Archetype !== expectedArchetype) {
-                critical.push(`Unexpected Archetype: ${String(asset.Archetype)}.`);
+                problems.push(`Unexpected Archetype: ${String(asset.Archetype)}.`);
             }
             if (typeof ExtendedItemGetData === "function") {
                 try {
                     const extendedData = ExtendedItemGetData(asset, asset.Archetype);
                     if (!extendedData || typeof extendedData !== "object") {
-                        critical.push("ExtendedItem modular lookup did not register SubbysPlushies.");
+                        problems.push("ExtendedItem modular lookup did not register SubbysPlushies.");
                     }
                 } catch (e) {
-                    critical.push(`ExtendedItem modular lookup failed: ${String(e)}`);
+                    problems.push(`ExtendedItem modular lookup failed: ${String(e)}`);
                 }
             }
         }
         const addonAsset = AssetGet(FAMILY, ADDON_GROUP, ASSET_NAME);
         if (!addonAsset) {
-            critical.push(`AssetGet returned null for ${ADDON_GROUP}.`);
+            problems.push(`AssetGet returned null for ${ADDON_GROUP}.`);
         } else {
             if (!Array.isArray(addonAsset.Layer) || addonAsset.Layer.length !== PLUSHES.length) {
-                critical.push(`Expected ${PLUSHES.length} ItemAddon plush layers.`);
+                problems.push(`Expected ${PLUSHES.length} ItemAddon plush layers.`);
             }
-            if (!addonAsset.Extended) critical.push("ItemAddon plush asset is not marked Extended.");
+            if (!addonAsset.Extended) problems.push("ItemAddon plush asset is not marked Extended.");
             if (typeof ExtendedItemGetData === "function") {
                 try {
                     const extendedData = ExtendedItemGetData(addonAsset, addonAsset.Archetype);
-                    if (!extendedData || typeof extendedData !== "object") critical.push("ItemAddon modular lookup did not register SubbysPlushies.");
+                    if (!extendedData || typeof extendedData !== "object") problems.push("ItemAddon modular lookup did not register SubbysPlushies.");
                 } catch (e) {
-                    critical.push(`ItemAddon ExtendedItem modular lookup failed: ${String(e)}`);
+                    problems.push(`ItemAddon ExtendedItem modular lookup failed: ${String(e)}`);
                 }
             }
         }
@@ -30638,21 +30867,16 @@ function SubbysPlushiesPageMain() {
             const prefix = extendedPrefixForGroup(groupName);
             for (const suffix of ["Init", "Load", "Draw", "Click"]) {
                 if (typeof window[`${prefix}${suffix}`] !== "function") {
-                    critical.push(`Missing standalone ExtendedItem callback for ${groupName}: ${suffix}.`);
+                    problems.push(`Missing standalone ExtendedItem callback for ${groupName}: ${suffix}.`);
                 }
             }
         }
         if (problems.length) {
-            for (const problem of problems) optionalStartupErrors.push({step: "post-registration-validation", error: problem});
-            warn("Optional compatibility checks reported warnings; core assets are checked separately.");
-            console.table(problems);
-        }
-        if (critical.length) {
             failed = true;
             ready = false;
-            error("CORE ASSET SAFETY CHECK FAILED:");
-            console.table(critical);
-            throw new Error("Core asset validation failed: " + critical.join(" "));
+            error("SAFETY CHECK FAILED:");
+            console.table(problems);
+            return false;
         }
         ready = true;
         failed = false;
@@ -34751,9 +34975,6 @@ function SubbysPlushiesPageMain() {
         void plushStartupArtwork.catch(e => warn("Background plush art preparation failed:", e));
         setStartupStage("registering-plush-assets");
         setupNativeAsset();
-        optionalStartupStep('native-plush-crafting', installPlushCrafting);
-        for (const delay of [1500, 5000, 12000])
-            window.setTimeout(() => optionalStartupStep('native-plush-crafting-retry', installPlushCrafting), delay);
         optionalStartupStep('plush-name-stability', plushNameInstallRecovery);
         try { installPlushStateHooks(); }
         catch (e) { warn("R133: some optional room/activity hooks could not be installed:", e); }
@@ -34768,14 +34989,12 @@ function SubbysPlushiesPageMain() {
         // The harmonizer has its own UI lifecycle. Do not initialize its watchers
         // before the core plushie, wardrobe and menu systems finish startup.
         optionalStartupStep("performance-budget", essentialsStartBudget);
-        optionalStartupStep("safe-mode-reconciliation", () => {
-            if(essentialsConfig().safeMode){
-                const flags=getFeatureSettings();
-                for(const flag of ESSENTIALS_SAFE_FLAGS)if(flags[flag])setFeatureSetting(flag,false);
-                if(flags.performanceMode!=='low')subbysApplyPerformanceMode('low','safe-startup');
-                else subbysPolicyReconcile('safe-startup');
-            }
-        });
+        if(essentialsConfig().safeMode){
+            const flags=getFeatureSettings();
+            for(const flag of ESSENTIALS_SAFE_FLAGS)if(flags[flag])setFeatureSetting(flag,false);
+            if(flags.performanceMode!=='low')subbysApplyPerformanceMode('low','safe-startup');
+            else subbysPolicyReconcile('safe-startup');
+        }
         optionalStartupStep("mascot-ui-safety", installRoomMascotUiSafety);
         optionalStartupStep("R133-character-selection-timing", installR133CharacterSelectionTiming);
         // Some beta/R133 builds expose optional selection entrypoints later.
@@ -34804,7 +35023,10 @@ function SubbysPlushiesPageMain() {
         // Some modded R133 clients have incomplete optional BC activity/text registries.
         // The native plush assets have already been installed at this point. Validation
         // errors are diagnostic, not grounds to disable the entire Essentials UI.
-        validate(); // Optional warnings remain diagnostic; structural failures throw.
+        if (!validate()) {
+            optionalStartupErrors.push({step: "post-registration-validation", error: "One or more compatibility checks failed; run /plushiedebug."});
+            warn("One or more validation checks failed, but the core addon will remain available. Run /plushiedebug.");
+        }
         optionalStartupStep("achievements", () => checkAchievements(true));
         optionalStartupStep("automatic-update-check", scheduleAutomaticUpdateCheck);
         setStartupStage("ready");
@@ -34855,7 +35077,7 @@ function SubbysPlushiesPageMain() {
 (() => {
     "use strict";
     const BOOT_TAG = "[Subby's Plushies bootstrap]";
-    const VERSION = "4.1.3";
+    const VERSION = "4.3.0";
     const RUNTIME_ATTR = "data-subbys-plushies-runtime";
     const VERSION_ATTR = "data-subbys-plushies-version";
     function pageGlobalsVisible() {
@@ -34907,7 +35129,6 @@ function SubbysPlushiesPageMain() {
                     console.log(BOOT_TAG, `Started v${VERSION} in Bondage Club's main world.`);
                 } catch (e) {
                     exposeBootstrapDiag("main-threw");
-                    try { document.documentElement?.setAttribute("data-subbys-plushies-startup", "main-threw"); } catch (_) {}
                     try { if (window.__SUBBYS_PLUSHIES_ACTIVE__ === VERSION && !window.SubbysPlushies)
                         delete window.__SUBBYS_PLUSHIES_ACTIVE__; } catch (_) {}
                     console.error(BOOT_TAG, "Main-world startup threw:", e);
