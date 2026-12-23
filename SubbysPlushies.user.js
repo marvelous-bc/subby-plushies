@@ -2,8 +2,8 @@
 // @name         Subby's Plushies & Essentials
 // @namespace    subbycat.subbysplushies
 // @author	     Marvelous
-// @version      4.3.0
-// @description  4.3.0 Fishdex: collect 151 fish with PawID, from Common to Celestial
+// @version      4.3.1
+// @description  4.3.1 Fishdex: collect 151 fish with PawID; old launchers work again and are asked to update
 // @released     2026-12-22
 // @homepageURL   https://github.com/marvelous-bc/subby-plushies
 // @supportURL    https://github.com/marvelous-bc/subby-plushies/issues
@@ -34,7 +34,7 @@
 // ==/UserScript==
 function SubbysPlushiesPageMain() {
     "use strict";
-    const VERSION = "4.3.0";
+    const VERSION = "4.3.1";
     try {
         document.documentElement?.setAttribute("data-subbys-plushies-runtime", "main-world-active");
         document.documentElement?.setAttribute("data-subbys-plushies-version", VERSION);
@@ -11794,6 +11794,78 @@ function SubbysPlushiesPageMain() {
         })();
         return updateCheckPromise;
     }
+    // Launchers 1.0.x only accept a file that contains the plugin's old name. Without the
+    // next line they refuse to load anything, so their users would never see the notice
+    // below. It is outside the userscript header, so script managers ignore it. Keep it.
+    // @name BC - Subby's Plushies
+    // v4.3.1: tell players with an outdated launcher where to get the current one.
+    const LAUNCHER_CURRENT = "2.4.5";
+    const LAUNCHER_URL = "https://github.com/marvelous-bc/subby-plushies/raw/refs/heads/main/SubbysPlushies-Launcher.user.js";
+    const LAUNCHER_OLD_NAME = "BC - Subby's Plushies + Wardrobe (Release Launcher)";
+    const LAUNCHER_SNOOZE_KEY = "SubbysPlushies:LauncherNoticeLater";
+    // "replace": only the old 1.0.x launcher. "remove": the old one still runs next to the
+    // current one. "update": an earlier 2.x launcher. "": up to date, or no launcher at all.
+    function launcherProblem() {
+        const old = !!window.__SUBBYS_PLUSHIES_RELEASE_LIVE_LOADER__;
+        const current = !!window.__SUBBYS_PLUSHIES_CLEANUP_LAUNCHER__;
+        if (old) return current ? "remove" : "replace";
+        if (!current) return "";
+        let version = "";
+        try { version = String(window.SubbysPlushiesLauncherDiag?.()?.launcherVersion || ""); } catch (_) {}
+        return /^\d+(\.\d+)+$/.test(version) && compareVersions(version, LAUNCHER_CURRENT) < 0 ? "update" : "";
+    }
+    function showLauncherNotice() {
+        const problem = launcherProblem();
+        if (!problem || !document.body || document.getElementById("subbys-launcher-notice")) return false;
+        const later = Number(readLocalJSON(LAUNCHER_SNOOZE_KEY, {}).until) || 0;
+        if (later > Date.now() && later < Date.now() + 2 * 86_400_000) return false;
+        const box = document.createElement("div");
+        box.id = "subbys-launcher-notice";
+        box.setAttribute("role", "alertdialog");
+        box.setAttribute("aria-labelledby", "subbys-launcher-notice-title");
+        Object.assign(box.style, { position: "fixed", top: "calc(14px + env(safe-area-inset-top, 0px))", left: "50%", transform: "translateX(-50%)", zIndex: "2147483645",
+            width: "min(440px, calc(100vw - 24px))", maxHeight: "calc(100vh - 28px)", overflowY: "auto", boxSizing: "border-box", padding: "15px 17px", borderRadius: "15px", border: "1px solid #ff9bd6",
+            background: "linear-gradient(110deg,#31183c,#54214c)", color: "#ffe9f7", font: "14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif", boxShadow: "0 9px 28px #000a" });
+        const title = document.createElement("strong");
+        title.id = "subbys-launcher-notice-title";
+        title.textContent = problem === "remove" ? "Please remove the old Subby's Plushies launcher" : "Please update your Subby's Plushies launcher";
+        Object.assign(title.style, { display: "block", fontSize: "16px", marginBottom: "6px" });
+        const steps = document.createElement("ol");
+        Object.assign(steps.style, { margin: "0 0 12px", paddingLeft: "21px" });
+        const remove = `In your userscript manager, delete the old one: "${LAUNCHER_OLD_NAME}".`;
+        for (const line of [
+            ...(problem === "remove" ? [] : ["Press the button below and confirm the install."]),
+            ...(problem === "update" ? [] : [remove]),
+            "Reload the game.",
+        ]) {
+            const item = document.createElement("li");
+            item.textContent = line;
+            steps.appendChild(item);
+        }
+        const buttons = document.createElement("div");
+        Object.assign(buttons.style, { display: "flex", gap: "9px", flexWrap: "wrap" });
+        const look = { minHeight: "40px", boxSizing: "border-box", padding: "9px 15px", borderRadius: "10px", border: "1px solid #ff9bd6", font: "600 14px/1.4 system-ui,-apple-system,Segoe UI,sans-serif", cursor: "pointer", textDecoration: "none" };
+        if (problem !== "remove") {
+            const link = document.createElement("a");
+            link.href = LAUNCHER_URL;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = "Update launcher";
+            Object.assign(link.style, look, { background: "#ff9bd6", color: "#2b1226" });
+            buttons.appendChild(link);
+        }
+        const close = document.createElement("button");
+        close.type = "button";
+        close.textContent = "Remind me tomorrow";
+        Object.assign(close.style, look, { background: "transparent", color: "#ffe9f7" });
+        close.addEventListener("click", () => { writeLocalJSON(LAUNCHER_SNOOZE_KEY, { until: Date.now() + 86_400_000 }); box.remove(); });
+        buttons.appendChild(close);
+        box.append(title, steps, buttons);
+        document.body.appendChild(box);
+        return true;
+    }
+    // On its own timer, so it also appears when the rest of the startup is slow or fails.
+    window.setTimeout(() => { try { showLauncherNotice(); } catch (e) { warn("Launcher notice unavailable:", e); } }, 3000);
     function scheduleAutomaticUpdateCheck() {
         if (!getFeatureSettings().autoUpdateChecks) return;
         let previous = 0;
@@ -35077,7 +35149,7 @@ function SubbysPlushiesPageMain() {
 (() => {
     "use strict";
     const BOOT_TAG = "[Subby's Plushies bootstrap]";
-    const VERSION = "4.3.0";
+    const VERSION = "4.3.1";
     const RUNTIME_ATTR = "data-subbys-plushies-runtime";
     const VERSION_ATTR = "data-subbys-plushies-version";
     function pageGlobalsVisible() {
