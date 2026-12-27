@@ -1,12 +1,13 @@
 {
-  "version": "4.3.3",
-  "released": "2026-12-22",
+  "version": "4.3.6",
+  "released": "2026-12-26",
   "name": "Subby's Plushies & Essentials",
   "changes": [
-    "Fishdex: collect 151 fish with PawID.",
-    "Players on older launchers are told in the game how to update."
+    "Fixed the Electron-BC crash when updating, and added update steps for that app.",
+    "Players on older launchers are told in the game how to update.",
+    "New legendary Fishdex fish: Eva's big fih."
   ],
-  "downloadUrl": "https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies-Launcher.user.js",
-  "notes": "Type /plushieupdateopen, confirm the launcher update, then press F5. Or open this link: https://github.com/marvelous-bc/subby-plushies/raw/refs/heads/main/SubbysPlushies-Launcher.user.js",
-  "sha256": "e29eb9ec3b1304c0b801444f8cdfdbc8ee850839dce1f83e3b1e1ed5998d9091"
+  "downloadUrl": "https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies-Launcher.user.js?install",
+  "notes": "In a browser: type /plushieupdateopen, confirm the launcher update and press F5. In the Electron-BC app: click Script in the top menu, then \"Update Exisiting Script From URL\", wait a few seconds and press F5.",
+  "sha256": "d9107a4442f29330534c9aa65e46af25492cf5712589dc8d6ee6ccd7f729602c"
 }

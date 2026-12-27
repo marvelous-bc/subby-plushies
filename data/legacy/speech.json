@@ -11,7 +11,7 @@
         "No more bonks.",
         "I require cuddles.",
         "Excuse me?!",
-        "Update me! Type /plushieupdateopen"
+        "Update me! Type /plushieupdate"
       ]
     },
     "calm": {
@@ -21,7 +21,7 @@
         "Hi there.",
         "Just plushie things.",
         "I'm watching.",
-        "Update me! Type /plushieupdateopen"
+        "Update me! Type /plushieupdate"
       ]
     },
     "happy": {
@@ -32,7 +32,7 @@
         "This is nice!",
         "Again!",
         "Hehe~",
-        "Update me! Type /plushieupdateopen"
+        "Update me! Type /plushieupdate"
       ]
     },
     "adoring": {
@@ -42,7 +42,7 @@
         "Never letting go.",
         "Best holder ever!",
         "More cuddles!",
-        "Update me! Type /plushieupdateopen"
+        "Update me! Type /plushieupdate"
       ]
     }
   },

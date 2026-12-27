@@ -22,9 +22,9 @@
   },
   "achievements": [
     {
-      "id": "launcher_update_1",
+      "id": "launcher_update_3",
       "name": "Please update Subby's Plushies!",
-      "description": "Your launcher is old, so you are missing the newest version and the Fishdex. Type /plushieupdateopen, confirm the launcher update, then press F5. Or open this link: https://github.com/marvelous-bc/subby-plushies/raw/refs/heads/main/SubbysPlushies-Launcher.user.js",
+      "description": "You are missing the newest version and the Fishdex. In a browser: type /plushieupdateopen, confirm the launcher update and press F5. In the Electron-BC app: click Script in the top menu, then \"Update Exisiting Script From URL\", wait a few seconds and press F5.",
       "condition": {
         "metric": "uniqueRoomsVisited",
         "operator": ">=",
@@ -33,9 +33,9 @@
       "hidden": true
     },
     {
-      "id": "launcher_update_2",
+      "id": "launcher_update_4",
       "name": "Subby's Plushies still needs an update!",
-      "description": "Your launcher is old, so you are missing the newest version and the Fishdex. Type /plushieupdateopen, confirm the launcher update, then press F5. Or open this link: https://github.com/marvelous-bc/subby-plushies/raw/refs/heads/main/SubbysPlushies-Launcher.user.js",
+      "description": "You are missing the newest version and the Fishdex. In a browser: type /plushieupdateopen, confirm the launcher update and press F5. In the Electron-BC app: click Script in the top menu, then \"Update Exisiting Script From URL\", wait a few seconds and press F5.",
       "condition": {
         "metric": "essentialsProgression.daily.interactions",
         "operator": ">=",

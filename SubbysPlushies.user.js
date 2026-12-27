@@ -2,9 +2,9 @@
 // @name         Subby's Plushies & Essentials
 // @namespace    subbycat.subbysplushies
 // @author	     Marvelous
-// @version      4.3.3
-// @description  4.3.3 Fishdex: collect 151 fish with PawID; players on old launchers are told how to update
-// @released     2026-12-22
+// @version      4.3.6
+// @description  4.3.6 Fishdex: collect 151 fish with PawID; players on old launchers are told how to update
+// @released     2026-12-26
 // @homepageURL   https://github.com/marvelous-bc/subby-plushies
 // @supportURL    https://github.com/marvelous-bc/subby-plushies/issues
 // @updateURL     https://raw.githubusercontent.com/marvelous-bc/subby-plushies/main/SubbysPlushies.user.js
@@ -34,7 +34,7 @@
 // ==/UserScript==
 function SubbysPlushiesPageMain() {
     "use strict";
-    const VERSION = "4.3.3";
+    const VERSION = "4.3.6";
     // Only readable here, while starting: it names the launcher that ran this file.
     const STARTED_BY = String(new Error().stack || "");
     try {
@@ -11814,6 +11814,11 @@ function SubbysPlushiesPageMain() {
     const LAUNCHER_CURRENT = "2.5.0";
     const LAUNCHER_URL = "https://github.com/marvelous-bc/subby-plushies/raw/refs/heads/main/SubbysPlushies-Launcher.user.js";
     const LAUNCHER_SNOOZE_KEY = "SubbysPlushies:LauncherNoticeLater";
+    // The Electron-BC app crashes when a page opens a link that ends in .user.js, and it never
+    // updates scripts by itself. Its players update from the app's own Script menu.
+    // "Exisiting" is how the app spells it.
+    const ELECTRON_BC = !!window.EBCContext;
+    const ELECTRON_BC_UPDATE = 'In the menu at the top of the app, click Script, then "Update Exisiting Script From URL". Wait a few seconds.';
     // Launchers published under another name. Installing the current one does not replace
     // them, so players have to delete them. Returns that name, or "".
     function oldLauncherName() {
@@ -11858,11 +11863,17 @@ function SubbysPlushiesPageMain() {
         Object.assign(title.style, { display: "block", fontSize: "16px", marginBottom: "6px" });
         const steps = document.createElement("ol");
         Object.assign(steps.style, { margin: "0 0 12px", paddingLeft: "21px" });
-        const remove = `In your userscript manager, delete the old one: "${oldLauncherName()}".`;
+        const remove = ELECTRON_BC
+            ? `In the app's Script menu, click the old one to turn it off: "${oldLauncherName()}".`
+            : `In your userscript manager, delete the old one: "${oldLauncherName()}".`;
+        const install = !ELECTRON_BC ? "Press the button below and confirm the install."
+            : problem === "update" ? ELECTRON_BC_UPDATE
+            : 'Press the button below. In the menu at the top of the app, click Script, then "Load From URL", paste the link and confirm.';
         for (const line of [
-            ...(problem === "remove" ? [] : ["Press the button below and confirm the install."]),
+            ...(problem === "remove" ? [] : [install]),
             ...(problem === "update" ? [] : [remove]),
-            "Reload the game.",
+            ELECTRON_BC ? "Press F5." : "Reload the game.",
+            ...(ELECTRON_BC && problem === "update" ? ['Still seeing this? Copy the link below, click Script, then "Load From URL", paste it, confirm and press F5.'] : []),
         ]) {
             const item = document.createElement("li");
             item.textContent = line;
@@ -11871,7 +11882,28 @@ function SubbysPlushiesPageMain() {
         const buttons = document.createElement("div");
         Object.assign(buttons.style, { display: "flex", gap: "9px", flexWrap: "wrap" });
         const look = { minHeight: "40px", boxSizing: "border-box", padding: "9px 15px", borderRadius: "10px", border: "1px solid #ff9bd6", font: "600 14px/1.4 system-ui,-apple-system,Segoe UI,sans-serif", cursor: "pointer", textDecoration: "none" };
-        if (problem !== "remove") {
+        if (problem !== "remove" && ELECTRON_BC) {
+            const copy = document.createElement("button");
+            copy.type = "button";
+            copy.textContent = "Copy launcher link";
+            Object.assign(copy.style, look, { background: "#ff9bd6", color: "#2b1226" });
+            copy.addEventListener("click", async () => {
+                try {
+                    await navigator.clipboard.writeText(LAUNCHER_URL);
+                    copy.textContent = "Copied!";
+                } catch (_) {
+                    // No clipboard access: show the link so it can be copied by hand.
+                    const field = document.createElement("input");
+                    field.readOnly = true;
+                    field.value = LAUNCHER_URL;
+                    field.setAttribute("aria-label", "Launcher link");
+                    Object.assign(field.style, { width: "100%", minHeight: "40px", boxSizing: "border-box" });
+                    copy.replaceWith(field);
+                    field.select();
+                }
+            });
+            buttons.appendChild(copy);
+        } else if (problem !== "remove") {
             const link = document.createElement("a");
             link.href = LAUNCHER_URL;
             link.target = "_blank";
@@ -11906,6 +11938,10 @@ function SubbysPlushiesPageMain() {
         }, 5000);
     }
     async function openLatestUpdatePage() {
+        if (ELECTRON_BC) {
+            appendLocalInfoBox("Update Subby's Plushies & Essentials", [ELECTRON_BC_UPDATE, "Then press F5."]);
+            return null;
+        }
         const info = lastUpdateInfo?.ok ? lastUpdateInfo : await checkForUpdates({ silent: false });
         // version.json points to the launcher, which is not what a direct install needs.
         const direct = !window.__SUBBYS_PLUSHIES_CLEANUP_LAUNCHER__ && !oldLauncherName();
@@ -17652,7 +17688,7 @@ function SubbysPlushiesPageMain() {
             [14,"Amethyst Seahorse","seahorse","#a86be0","#e3c2ff","#ffffff"],[13,"Comet Minnow","slim","#ffd76a","#ff9d5c","#fff7d6"]] },
         { name: "Legendary", weight: 15, color: "#ffc861", fish: [
             [147,"Abyssal Lanternking","lantern","#2f3a75","#4f5fc0","#7dfff0"],[148,"Thousand-Year Turtle","turtle","#4f8a6a","#c9a040","#f5ffd0"],
-            [149,"Prismatic Seadrake","wyrm","#ff7fb8","#6fe0ff","#fff07a"],[12,"Frostpurr Trout","cat","#cfeaf5","#7fb7d6","#ffffff"],
+            [149,"Prismatic Seadrake","wyrm","#ff7fb8","#6fe0ff","#fff07a"],[12,"Eva's big fih","big","#a8745a","#7d4f3a","#e8bd9c"],
             [11,"Twilight Moonray","ray","#5a5fb8","#c3b4ff","#ffe9a8"],[10,"Nebula Angelfish","angel","#8a4fd1","#ff8fd0","#ffe0ff"],
             [9,"Crystal Whiskerfish","cat","#a8ecff","#6cc4e8","#ffffff"],[8,"Phoenix Guppy","betta","#ff6a3d","#ffc23d","#fff0b0"],
             [7,"Stardust Axolotl","axolotl","#ffc2e2","#ff7fb5","#fff2a8"],[6,"Dreamglass Betta","betta","#a5c8ff","#e2a8ff","#ffffff"]] },
@@ -17668,6 +17704,9 @@ function SubbysPlushiesPageMain() {
         ({ id: `rare-${id}`, name, shape, body, fin, glow, tier: tier.name, color: tier.color, oneIn: Math.round(FISHDEX_WEIGHT / tier.weight) })))
         .map((fish, index) => Object.freeze({ ...fish, number: index + 1 })));
     const FISHDEX_CATCH_EVERY = 10;
+    // One extra fish outside the 151. Nothing on the page mentions it until the shown player has it.
+    // Same id and name as SECRET_FISH in PawID's fishdex-species.mjs.
+    const FISHDEX_SECRET = Object.freeze({ id: "rare-750", name: "The Last Wishscale", color: "#ffe08a", oneIn: 750_000, art: `<svg viewBox="0 0 200 140" width="200" height="140" aria-hidden="true" style="max-width:100%;height:auto;display:block;margin:0 auto"><defs><linearGradient id="SubbysFishdexWishBody" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7df5dc"/><stop offset=".55" stop-color="#3fa6c9"/><stop offset="1" stop-color="#5a4fc4"/></linearGradient><linearGradient id="SubbysFishdexWishFin" x1="1" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe9a3"/><stop offset=".5" stop-color="#ffb25e"/><stop offset="1" stop-color="#b45cf0"/></linearGradient></defs><path d="M70 74Q40 34 10 30q14 16 12 30Q8 64 4 76q16 0 22 8-8 12-4 28 26-4 48-32z" fill="url(#SubbysFishdexWishFin)"/><path d="M60 74Q38 52 20 40M60 76Q38 76 14 73M62 80Q46 96 30 104" fill="none" stroke="#fff3c4" stroke-width="1.8" stroke-linecap="round" opacity=".8"/><path d="M92 54Q84 18 112 6q-4 12 4 18 4-10 16-12-6 14 0 24 0 12-10 20z" fill="url(#SubbysFishdexWishFin)"/><path d="M100 50Q96 28 108 14M110 48q0-14 10-26" fill="none" stroke="#fff3c4" stroke-width="1.8" stroke-linecap="round" opacity=".8"/><path d="M60 78Q84 44 126 46q38 4 46 30-8 28-46 30-42 2-66-28z" fill="url(#SubbysFishdexWishBody)"/><path d="M76 86q30 20 72 12 12-4 18-10-12 18-42 18-30 0-48-20z" fill="#fff3c4" opacity=".75"/><path d="M84 66q6 8 0 16M96 60q8 10 0 24M109 58q8 12 0 28" fill="none" stroke="#d6fff4" stroke-width="2.4" stroke-linecap="round"/><path d="M112 88q-14 10-14 32 10-4 14-12 4 8 12 10 2-16-2-28z" fill="url(#SubbysFishdexWishFin)"/><path d="M136 50q-4-18-18-24 20-2 28 22zM152 52q2-16 16-24-4 16-6 30z" fill="#ffe9a3" stroke="#d99a3c" stroke-width="1.4" stroke-linejoin="round"/><circle cx="148" cy="72" r="8.500" fill="#fff"/><circle cx="150" cy="72.500" r="5.600" fill="#5a2f8f"/><circle cx="148" cy="69.500" r="2.200" fill="#fff"/><circle cx="142" cy="86" r="4.500" fill="#ff9ac0" opacity=".6"/><path d="M160 88q5 1 8-4" fill="none" stroke="#2d3f7d" stroke-width="2.200" stroke-linecap="round"/><path d="M170 80q14 2 18 14M168 86q8 6 8 18" fill="none" stroke="#ffe9a3" stroke-width="2.200" stroke-linecap="round"/><path d="M157 38l3 7 7 3-7 3-3 7-3-7-7-3 7-3z" fill="#fff" stroke="#ffe08a" stroke-width="1.200"/><path d="M40 14l2 5 5 2-5 2-2 5-2-5-5-2 5-2zM186 40l1.500 4 4 1.500-4 1.500-1.500 4-1.500-4-4-1.500 4-1.500zM74 122l1.500 4 4 1.500-4 1.500-1.500 4-1.500-4-4-1.500 4-1.500z" fill="#fff3a0"/></svg>` });
     const fishdexState = { member: 0, filter: "all", tier: "", sort: "number", search: "", fresh: {}, freshFor: 0, data: null, loading: false, error: "", request: 0 };
     // Shapes and colours above are constants, so this markup never holds outside text.
     function fishdexArt(fish, caught) {
@@ -17700,6 +17739,7 @@ function SubbysPlushiesPageMain() {
             shark: `<path d="M28 34 8 14q4 18 0 38z" fill="${body}"/><path d="M44 22 52 4l14 18z" fill="${body}"/><path d="M22 34Q46 10 88 30 66 52 22 34z" fill="${body}"/><path d="M34 38q24 12 50-6-20 6-50 6z" fill="${glow}"/><path d="M50 42l-2 15 14-13z" fill="${fin}"/><path d="M60 26v8M65 26v8" stroke="${fin}" stroke-width="2" stroke-linecap="round"/>${eye(75, 27)}`,
             whale: `<path d="M22 30Q10 26 6 12q10 0 14 6 2-8 10-10 2 14-4 22z" fill="${body}"/><path d="M16 30Q34 8 62 12q26 4 26 24-2 20-32 20-28 0-40-26z" fill="${body}"/><path d="M34 48q26 6 53-9-3 17-31 17-13 0-22-8z" fill="${glow}"/><path d="M54 46l-6 14 14-10z" fill="${fin}"/><path d="M62 11q-1-6-7-7M62 11q1-6 7-7" fill="none" stroke="${fin}" stroke-width="2.4" stroke-linecap="round"/>${eye(75, 30)}${cheek(71, 37)}`,
             shrimp: `<path d="M20 50q-10 2-13 9M20 50q-10-4-15 0" stroke="${fin}" stroke-width="4" stroke-linecap="round"/><path d="M22 48Q26 18 56 18q22 0 26 12-10 10-24 6-14-2-20 14-6 8-16-2z" fill="${body}"/><path d="M38 24l7 15M50 19l4 17M30 34l11 9" stroke="${glow}" stroke-width="2.4" stroke-linecap="round"/><path d="M52 37l-3 9M60 38l-1 9M68 37l2 8" stroke="${fin}" stroke-width="2.6" stroke-linecap="round"/><path d="M76 20q6-14 16-14M78 22q8-8 15-7" fill="none" stroke="${fin}" stroke-width="2" stroke-linecap="round"/>${eye(73, 25)}${cheek(70, 32)}`,
+            big: `<path d="M22 33 5 15q-4 9 2 18-6 9-2 18z" fill="${fin}"/><path d="M36 14Q48 1 66 11l-4 8z" fill="${fin}"/><path d="M17 33Q30 8 60 9q30 2 33 24-3 22-33 24-30 0-43-24z" fill="${body}"/><path d="M28 43q26 17 58 2-9 12-27 12-20 0-31-14z" fill="${glow}" opacity=".55"/><path d="M69 12q-8 20 0 42" fill="none" stroke="${fin}" stroke-width="2.4" stroke-linecap="round"/><path d="M33 26q5 5 0 11M43 20q5 5 0 10M43 35q5 5 0 10M54 17q5 5 0 10M54 32q5 5 0 10" fill="none" stroke="${fin}" stroke-width="2.4" stroke-linecap="round"/><path d="M50 48q-3 11 6 14 6-5 5-13z" fill="${fin}"/><path d="M84 42q4 1 7-3" fill="none" stroke="${fin}" stroke-width="2.2" stroke-linecap="round"/>${eye(80, 27)}${cheek(77, 37)}`,
             snail: `<path d="M12 52q18 8 60 2 14-4 12-16" fill="none" stroke="${fin}" stroke-width="10" stroke-linecap="round"/><path d="M82 34 80 20M87 34l4-13" stroke="${fin}" stroke-width="3" stroke-linecap="round"/><circle cx="44" cy="31" r="22" fill="${body}"/><path d="M44 31q0-7 7-6 8 3 5 12-5 9-15 6-12-6-8-19 6-10 18-9" fill="none" stroke="${glow}" stroke-width="3.2" stroke-linecap="round"/>${eye(80, 19)}${eye(91, 20)}${cheek(83, 44)}`,
         });
         return `<svg viewBox="0 0 96 64" width="96" height="64" aria-hidden="true" style="max-width:100%;height:auto;display:block;margin:0 auto">${shapes[fish.shape]}</svg>`;
@@ -17707,7 +17747,7 @@ function SubbysPlushiesPageMain() {
     // Keeps only known fish with sensible counts, whatever the server or cache holds.
     function fishdexClean(raw) {
         const fish = {};
-        for (const { id } of FISHDEX_FISH) {
+        for (const { id } of [...FISHDEX_FISH, FISHDEX_SECRET]) {
             const count = raw?.fish?.[id];
             if (Number.isSafeInteger(count) && count > 0) fish[id] = count;
         }
@@ -17784,9 +17824,9 @@ function SubbysPlushiesPageMain() {
         const colors = getExtensionsStyle(), { data, loading, error, filter, tier, sort, search, member } = fishdexState;
         const focused = host.contains(document.activeElement) ? document.activeElement?.dataset?.fishdexControl : null;
         host.replaceChildren();
-        if (fishdexState.filter === "new" && !Object.keys(fishdexState.fresh).length) fishdexState.filter = "all";
+        if (fishdexState.filter === "new" && !Object.keys(fishdexState.fresh).some(id => id !== FISHDEX_SECRET.id)) fishdexState.filter = "all";
         const own = member === currentAccountMemberNumber(), fish = data?.fish || {};
-        const fresh = own && fishdexState.freshFor === member ? fishdexState.fresh : {}, freshIds = Object.keys(fresh);
+        const fresh = own && fishdexState.freshFor === member ? fishdexState.fresh : {}, freshIds = Object.keys(fresh), freshListed = freshIds.filter(id => id !== FISHDEX_SECRET.id);
         const caught = FISHDEX_FISH.filter(f => fish[f.id]).length, total = Object.values(fish).reduce((a, b) => a + b, 0);
         const text = (parent, value, style = {}) => {
             const node = document.createElement("div");
@@ -17845,6 +17885,19 @@ function SubbysPlushiesPageMain() {
         if (error) Object.assign(status.style, { color: colors.text, fontWeight: "bold" });
         host.appendChild(summary);
 
+        const secretCount = fish[FISHDEX_SECRET.id] || 0;
+        if (secretCount) {
+            const section = makeExtensionsSection("✨ Secret fish"), box = document.createElement("div");
+            box.dataset.fishSecret = "1";
+            Object.assign(box.style, { position: "relative", padding: "12px 10px", borderRadius: "11px", textAlign: "center", overflowWrap: "anywhere", border: `1px solid ${FISHDEX_SECRET.color}`,
+                background: `radial-gradient(circle at 50% 35%,${FISHDEX_SECRET.color}40,#1d1826 78%)`, boxShadow: `0 0 16px ${FISHDEX_SECRET.color}88` });
+            box.innerHTML = FISHDEX_SECRET.art;
+            text(box, FISHDEX_SECRET.name, { color: "#fffff0", fontWeight: "bold", fontSize: "16px", marginTop: "6px" });
+            text(box, `Secret · 1 in ${FISHDEX_SECRET.oneIn.toLocaleString()}${secretCount > 1 ? ` · ×${secretCount.toLocaleString()}` : ""}`, { color: FISHDEX_SECRET.color, fontSize: "12px", marginTop: "3px" });
+            if (fresh[FISHDEX_SECRET.id]) text(box, "NEW", { position: "absolute", top: "8px", right: "8px", padding: "1px 7px", borderRadius: "99px", background: "#ff8fcf", color: "#2b1226", fontSize: "11px", fontWeight: "bold" });
+            section.appendChild(box);
+            host.appendChild(section);
+        }
         if (data) {
             const section = makeExtensionsSection("Species");
             const makeBar = () => {
@@ -17855,7 +17908,7 @@ function SubbysPlushiesPageMain() {
             };
             const bar = makeBar();
             const filters = [["all", `All ${FISHDEX_FISH.length}`], ["caught", `Caught ${caught}`], ["missing", `Missing ${FISHDEX_FISH.length - caught}`]];
-            if (freshIds.length) filters.push(["new", `New ${freshIds.length}`]);
+            if (freshListed.length) filters.push(["new", `New ${freshListed.length}`]);
             for (const [key, label] of filters) {
                 const button = control(makeExtensionsButton(filter === key ? `✓ ${label}` : label, () => { fishdexState.filter = key; fishdexPaint(); }, { active: filter === key }), key);
                 button.setAttribute("aria-pressed", String(filter === key));
@@ -35181,7 +35234,7 @@ function SubbysPlushiesPageMain() {
 (() => {
     "use strict";
     const BOOT_TAG = "[Subby's Plushies bootstrap]";
-    const VERSION = "4.3.3";
+    const VERSION = "4.3.6";
     const RUNTIME_ATTR = "data-subbys-plushies-runtime";
     const VERSION_ATTR = "data-subbys-plushies-version";
     function pageGlobalsVisible() {
